@@ -121,6 +121,9 @@ class ConversationBridge:
         self._resumption_handle: str | None = None
         self._resumable: bool = False
         self._reconnecting = False
+        self._connecting_live = False
+        self._pending_live_refresh = False
+        self._live_session_role: CallerRole | None = None
         self._suppress_provider_audio = False
         self._closed = False
         self._task_counter = 0
@@ -213,6 +216,7 @@ class ConversationBridge:
         # Live session so a fresh wake never receives an old adapter's provider_call_id.
         self._resumption_handle = None
         self._resumable = False
+        self._pending_live_refresh = False
         self._suppress_provider_audio = False
         self.coordinator.set_delivery_suspended(False)
         reconciled = self._ledger.reconcile_reconnect(
@@ -225,12 +229,22 @@ class ConversationBridge:
             await self._connect_live(resumption_handle=None)
 
         await self.coordinator.wake()
+        if (
+            self._pending_live_refresh
+            and self.coordinator.awake
+            and not self._closed
+            and self._live is not None
+        ):
+            self._resumption_handle = None
+            self._resumable = False
+            await self._reconnect_live()
         if reconciled:
             await self.emit_task_ledger()
 
     async def sleep(self) -> None:
         self._resumption_handle = None
         self._resumable = False
+        self._pending_live_refresh = False
         self._suppress_provider_audio = False
         self._pending_context_notes.clear()
         self.coordinator.set_delivery_suspended(False)
@@ -245,6 +259,7 @@ class ConversationBridge:
 
     async def close(self) -> None:
         self._closed = True
+        self._pending_live_refresh = False
         self._pending_context_notes.clear()
         self._cancelled_call_ids.clear()
         if self._watchdog_task is not None:
@@ -335,15 +350,17 @@ class ConversationBridge:
             if (
                 override.simulated_role != previous_role
                 and self.coordinator.awake
-                and self._live is not None
                 and self._live_factory is not None
             ):
                 # Refresh the Live session immediately so the provider's tool declarations
                 # and active Assist MCP tool set reflect the updated role without waiting
-                # for a manual reconnect.
+                # for a manual reconnect, including when a reconnect handshake is in flight.
                 self._resumption_handle = None
                 self._resumable = False
-                await self._reconnect_live()
+                if self._reconnecting or self._connecting_live:
+                    self._pending_live_refresh = True
+                elif self._live is not None:
+                    await self._reconnect_live()
 
     # --- Live Provider Connection & Event Loop ---
 
@@ -372,30 +389,38 @@ class ConversationBridge:
     async def _connect_live(self, *, resumption_handle: str | None) -> LiveVoiceAdapter | None:
         if self._live_factory is None:
             return None
-        home_tools: list[ToolDeclaration] | None = None
-        if self._home_assist_mcp_executor is not None:
-            home_tools = await self._home_assist_mcp_executor.list_tools(
-                config=self._persona.config,
-                caller_role=self.coordinator.caller_role,
-            )
-            self._active_assist_mcp_tools = {t.name for t in home_tools}
-            if self._home_assist_mcp_executor.last_discovery_error:
-                await self._safe_send_json(
-                    TranscriptEvent(
-                        role="system",
-                        text=self._home_assist_mcp_executor.last_discovery_error,
-                        final=True,
-                    ).model_dump_json()
+        self._connecting_live = True
+        connect_role = self.coordinator.caller_role
+        try:
+            home_tools: list[ToolDeclaration] | None = None
+            if self._home_assist_mcp_executor is not None:
+                home_tools = await self._home_assist_mcp_executor.list_tools(
+                    config=self._persona.config,
+                    caller_role=connect_role,
                 )
-        else:
-            self._active_assist_mcp_tools = set()
-        adapter = self._live_factory()
-        await adapter.connect(
-            self._build_live_config(resumption_handle=resumption_handle, home_tools=home_tools)
-        )
-        self._live = adapter
-        self._live_loop_task = asyncio.create_task(self._consume_live_events(adapter))
-        return adapter
+                self._active_assist_mcp_tools = {t.name for t in home_tools}
+                if self._home_assist_mcp_executor.last_discovery_error:
+                    await self._safe_send_json(
+                        TranscriptEvent(
+                            role="system",
+                            text=self._home_assist_mcp_executor.last_discovery_error,
+                            final=True,
+                        ).model_dump_json()
+                    )
+            else:
+                self._active_assist_mcp_tools = set()
+            adapter = self._live_factory()
+            await adapter.connect(
+                self._build_live_config(resumption_handle=resumption_handle, home_tools=home_tools)
+            )
+            self._live = adapter
+            self._live_session_role = connect_role
+            if self.coordinator.caller_role != connect_role:
+                self._pending_live_refresh = True
+            self._live_loop_task = asyncio.create_task(self._consume_live_events(adapter))
+            return adapter
+        finally:
+            self._connecting_live = False
 
     async def _disconnect_live(self) -> None:
         task = self._live_loop_task
@@ -407,6 +432,7 @@ class ConversationBridge:
 
         adapter = self._live
         self._live = None
+        self._live_session_role = None
         if adapter is not None:
             with contextlib.suppress(Exception):
                 await adapter.close()
@@ -483,44 +509,62 @@ class ConversationBridge:
         await self.emit_task_ledger()
 
         try:
-            old_adapter = self._live
-            self._live = None
-            if old_adapter is not None:
-                with contextlib.suppress(Exception):
-                    await old_adapter.close()
-
-            use_handle = self._resumption_handle if self._resumable else None
-            surviving_call_ids: set[str] = (
-                {
-                    r.provider_call_id
-                    for r in self._ledger.list_for_conversation(self.conversation_id)
-                    if r.provider_call_id is not None
-                }
-                if use_handle is not None
-                else set()
-            )
-
-            last_exc: Exception | None = None
             replacement_live: LiveVoiceAdapter | None = None
-            for _attempt in range(self._max_reconnect_attempts):
-                try:
-                    replacement_live = await self._connect_live(resumption_handle=use_handle)
-                    last_exc = None
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    use_handle = None
-                    surviving_call_ids = set()
+            surviving_call_ids: set[str] = set()
+            use_handle: str | None = None
 
-            if last_exc is not None:
-                await self._safe_send_json(
-                    TranscriptEvent(
-                        role="system",
-                        text=f"Live reconnect failed: {last_exc}",
-                        final=True,
-                    ).model_dump_json()
+            for _refresh_round in range(5):
+                self._pending_live_refresh = False
+                await self._disconnect_live()
+
+                if self._closed or not self.coordinator.awake:
+                    return
+
+                use_handle = self._resumption_handle if self._resumable else None
+                surviving_call_ids = (
+                    {
+                        r.provider_call_id
+                        for r in self._ledger.list_for_conversation(self.conversation_id)
+                        if r.provider_call_id is not None
+                    }
+                    if use_handle is not None
+                    else set()
                 )
-                return
+
+                last_exc: Exception | None = None
+                replacement_live = None
+                for _attempt in range(self._max_reconnect_attempts):
+                    try:
+                        replacement_live = await self._connect_live(resumption_handle=use_handle)
+                        last_exc = None
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        use_handle = None
+                        surviving_call_ids = set()
+
+                if last_exc is not None:
+                    await self._safe_send_json(
+                        TranscriptEvent(
+                            role="system",
+                            text=f"Live reconnect failed: {last_exc}",
+                            final=True,
+                        ).model_dump_json()
+                    )
+                    return
+
+                if self._closed or not self.coordinator.awake:
+                    await self._disconnect_live()
+                    return
+
+                if (
+                    self._pending_live_refresh
+                    or self._live_session_role != self.coordinator.caller_role
+                ):
+                    self._resumption_handle = None
+                    self._resumable = False
+                    continue
+                break
 
             await self._safe_send_json(
                 TranscriptEvent(

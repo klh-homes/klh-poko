@@ -31,27 +31,93 @@ RESERVED_LIVE_TOOL_NAMES = frozenset(
 GUEST_READONLY_ASSIST_TOOLS = frozenset(
     {
         "GetLiveContext",
+        "GetDateTime",
         "HassGetState",
         "HassGetCurrentDate",
         "HassGetCurrentTime",
+        "HassTimerStatus",
         "HassClimateGetTemperature",
     }
 )
+
+# Trusted HA 2026+ Assist API integration namespaces and their exact allowed tool names.
+# Mirrors Home Assistant Core's ``LLM_API_ASSIST`` registrations across domain ``llm.py`` modules,
+# explicitly excluding admin/Home-Assistant-API tools (e.g. ``homeassistant__call_action``,
+# ``homeassistant__render_template``, ``config__*``, ``hassio__*``, ``system_log__*``).
+TRUSTED_ASSIST_NAMESPACED_TOOLS: dict[str, frozenset[str]] = {
+    "homeassistant": frozenset({"GetLiveContext"}),
+    "llm": frozenset({"GetDateTime"}),
+    "light": frozenset({"HassLightSet"}),
+    "climate": frozenset(
+        {
+            "HassClimateSetTemperature",
+            "HassClimateGetTemperature",
+            "HassClimateSetFanMode",
+            "HassClimateSetMode",
+        }
+    ),
+    "fan": frozenset({"HassFanSetSpeed"}),
+    "humidifier": frozenset({"HassHumidifierSetpoint", "HassHumidifierMode"}),
+    "media_player": frozenset(
+        {
+            "HassMediaNext",
+            "HassMediaPause",
+            "HassMediaPlayerMute",
+            "HassMediaPlayerUnmute",
+            "HassMediaPrevious",
+            "HassMediaUnpause",
+            "HassSetVolume",
+            "HassSetVolumeRelative",
+            "HassMediaSearchAndPlay",
+            "search_media",
+            "play_media",
+        }
+    ),
+    "cover": frozenset({"HassOpenCover", "HassCloseCover", "HassSetPosition", "HassStopMoving"}),
+    "vacuum": frozenset({"HassVacuumStart", "HassVacuumReturnToBase", "HassVacuumCleanArea"}),
+    "lawn_mower": frozenset({"HassLawnMowerStartMowing", "HassLawnMowerDock"}),
+    "assist_satellite": frozenset({"HassBroadcast"}),
+    "calendar": frozenset({"get_events"}),
+    "todo": frozenset(
+        {
+            "get_items",
+            "HassListAddItem",
+            "HassListCompleteItem",
+            "HassListRemoveItem",
+        }
+    ),
+}
+
+# Owner-only dynamic Assist namespaces (user-exposed HA scripts and intent_scripts).
+OWNER_ONLY_DYNAMIC_ASSIST_NAMESPACES = frozenset({"script", "intent_script"})
 
 # Single-domain HA Assist MCP canonical tools allowed for Guests when that domain is allowlisted.
 ASSIST_TOOL_IMPLIED_DOMAIN: dict[str, str] = {
     "HassLightSet": "light",
     "HassClimateSetTemperature": "climate",
     "HassClimateSetMode": "climate",
+    "HassClimateSetFanMode": "climate",
     "HassMediaPause": "media_player",
     "HassMediaUnpause": "media_player",
     "HassMediaNext": "media_player",
     "HassMediaPrevious": "media_player",
+    "HassMediaPlayerMute": "media_player",
+    "HassMediaPlayerUnmute": "media_player",
     "HassSetVolume": "media_player",
+    "HassSetVolumeRelative": "media_player",
     "HassMediaSearchAndPlay": "media_player",
+    "media_player__search_media": "media_player",
+    "media_player__play_media": "media_player",
     "HassOpenCover": "cover",
     "HassCloseCover": "cover",
     "HassFanSetSpeed": "fan",
+    "HassHumidifierSetpoint": "humidifier",
+    "HassHumidifierMode": "humidifier",
+    "HassVacuumStart": "vacuum",
+    "HassVacuumReturnToBase": "vacuum",
+    "HassVacuumCleanArea": "vacuum",
+    "HassLawnMowerStartMowing": "lawn_mower",
+    "HassLawnMowerDock": "lawn_mower",
 }
 
 # Multi-domain Assist canonical tools whose ``domain`` argument must be constrained for Guests.
@@ -61,6 +127,7 @@ MULTI_DOMAIN_ASSIST_TOOL_DOMAINS: dict[str, frozenset[str] | None] = {
     "HassTurnOff": None,
     "HassToggle": None,
     "HassSetPosition": frozenset({"cover", "valve"}),
+    "HassStopMoving": frozenset({"cover", "valve"}),
 }
 
 _ALLOWED_SCHEMA_TYPES = frozenset({"object", "string", "number", "integer", "boolean", "array"})
@@ -93,10 +160,12 @@ class HomeAssistMcpExecutor(Protocol):
 def canonical_assist_tool_name(name: str) -> str | None:
     """Map trusted HA native Assist MCP tool names to their canonical Assist name.
 
-    Supports both HA 2026+ namespaced names (``homeassistant__GetLiveContext``,
-    ``intent__HassTurnOn``, etc.) and bare Assist names (``GetLiveContext``, ``HassTurnOn``).
-    Rejects reserved Poko names and unknown/non-Assist namespaces so admin or custom LLM
-    APIs on a multi-API ``/api/mcp`` endpoint are never accidentally exposed on Live.
+    Supports HA 2026+ namespaced names across Assist integration modules
+    (``homeassistant__GetLiveContext``, ``llm__GetDateTime``, ``intent__HassTurnOn``,
+    ``light__HassLightSet``, ``media_player__HassMediaPause``, ``climate__*``, etc.)
+    as well as bare Assist names (``GetLiveContext``, ``HassTurnOn``).
+    Rejects reserved Poko names and unknown/admin namespaces so non-Assist tools
+    (such as ``homeassistant__call_action`` or ``config__*``) are never exposed on Live.
     """
     cleaned = name.strip()
     if not cleaned or cleaned in RESERVED_LIVE_TOOL_NAMES:
@@ -104,15 +173,20 @@ def canonical_assist_tool_name(name: str) -> str | None:
 
     if "__" in cleaned:
         namespace, _, local = cleaned.partition("__")
-        if not local or "__" in local:
+        if not namespace or not local or "__" in local:
             return None
-        if namespace == "homeassistant" and local == "GetLiveContext":
-            return "GetLiveContext"
         if namespace == "intent" and local.startswith("Hass"):
             return local
+        allowed_locals = TRUSTED_ASSIST_NAMESPACED_TOOLS.get(namespace)
+        if allowed_locals is not None and local in allowed_locals:
+            if local in ("GetLiveContext", "GetDateTime") or local.startswith("Hass"):
+                return local
+            return cleaned
+        if namespace in OWNER_ONLY_DYNAMIC_ASSIST_NAMESPACES:
+            return cleaned
         return None
 
-    if cleaned == "GetLiveContext" or cleaned.startswith("Hass"):
+    if cleaned in ("GetLiveContext", "GetDateTime") or cleaned.startswith("Hass"):
         return cleaned
     return None
 
@@ -328,11 +402,16 @@ def guard_assist_mcp_args_for_role(
 
 
 def _is_matching_rpc_envelope(payload: Any, *, expected_id: int) -> bool:
-    return (
-        isinstance(payload, dict)
-        and payload.get("id") == expected_id
-        and ("result" in payload or "error" in payload)
-    )
+    if not isinstance(payload, dict):
+        return False
+    msg_id = payload.get("id")
+    if isinstance(msg_id, bool) or not isinstance(msg_id, int) or msg_id != expected_id:
+        return False
+    has_result = "result" in payload and payload["result"] is not None
+    has_error = "error" in payload and payload["error"] is not None
+    if has_result == has_error:
+        return False
+    return not (has_error and not isinstance(payload["error"], dict))
 
 
 def _parse_mcp_response_body(resp: httpx.Response, *, expected_id: int) -> dict[str, Any]:
@@ -518,21 +597,28 @@ class HomeAssistantAssistMcpClient:
         async with self._init_lock:
             if self._initialized:
                 return
-            await self._post_rpc(
-                "initialize",
-                {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": {"name": "klh-poko", "version": __version__},
-                },
-                allow_reinit=False,
-            )
-            notif_resp = await self._client.post(
-                self._endpoint,
-                headers=self._request_headers(self._session_id),
-                json={"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
-            )
-            notif_resp.raise_for_status()
+            # Clear any stale provisional session ID before starting a new handshake.
+            self._session_id = None
+            try:
+                await self._post_rpc(
+                    "initialize",
+                    {
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "capabilities": {},
+                        "clientInfo": {"name": "klh-poko", "version": __version__},
+                    },
+                    allow_reinit=False,
+                )
+                notif_resp = await self._client.post(
+                    self._endpoint,
+                    headers=self._request_headers(self._session_id),
+                    json={"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+                )
+                notif_resp.raise_for_status()
+            except Exception:
+                self._session_id = None
+                self._initialized = False
+                raise
             self._initialized = True
 
     async def _fetch_raw_tools(self, *, force_refresh: bool = False) -> list[dict[str, Any]]:

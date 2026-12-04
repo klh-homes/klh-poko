@@ -22,8 +22,9 @@ from klh_poko.live.gemini import build_gemini_live_connect_config
 
 REPO_PERSONA = Path(__file__).resolve().parents[2] / "persona"
 
-# Mirrors HA Core 2026.11.2 namespaced MCP tool declarations (homeassistant__ / intent__)
-# plus non-Assist/reserved tools that must be rejected.
+# Mirrors HA Core 2026.11.2 real namespaced Assist MCP tool declarations across integration
+# modules (homeassistant__, llm__, intent__, light__, media_player__, climate__, todo__, script__)
+# plus non-Assist/admin/reserved tools that must be rejected.
 UPSTREAM_HA_2026_MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "homeassistant__GetLiveContext",
@@ -34,6 +35,11 @@ UPSTREAM_HA_2026_MCP_TOOLS: list[dict[str, Any]] = [
             "properties": {},
             "additionalProperties": False,
         },
+    },
+    {
+        "name": "llm__GetDateTime",
+        "description": "Provides the current date and time.",
+        "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "intent__HassTurnOn",
@@ -63,7 +69,7 @@ UPSTREAM_HA_2026_MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "intent__HassLightSet",
+        "name": "light__HassLightSet",
         "description": "Sets the brightness or color of a light.",
         "inputSchema": {
             "type": "object",
@@ -71,6 +77,28 @@ UPSTREAM_HA_2026_MCP_TOOLS: list[dict[str, Any]] = [
                 "name": {"type": "string"},
                 "area": {"type": "string"},
                 "brightness": {"type": "integer", "minimum": 0, "maximum": 100},
+            },
+        },
+    },
+    {
+        "name": "media_player__HassMediaPause",
+        "description": "Pauses a media player.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "area": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "climate__HassClimateSetTemperature",
+        "description": "Sets target temperature on a climate entity.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "area": {"type": "string"},
+                "temperature": {"type": "number"},
             },
         },
     },
@@ -88,7 +116,7 @@ UPSTREAM_HA_2026_MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "intent__HassListAddItem",
+        "name": "todo__HassListAddItem",
         "description": "Adds an item to a shopping/todo list.",
         "inputSchema": {
             "type": "object",
@@ -97,9 +125,29 @@ UPSTREAM_HA_2026_MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        # Non-Assist admin/custom namespace must NEVER leak onto the Live voice surface.
+        "name": "script__goodnight_routine",
+        "description": "Runs the exposed goodnight Assist script (Owner-only).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        # HA Admin/Home-Assistant API tools MUST NEVER leak onto the Live Assist surface.
+        "name": "homeassistant__call_action",
+        "description": "Admin-only arbitrary service call",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "config__reload_config_entry",
+        "description": "Admin-only config reload",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "admin__RestartCore",
         "description": "Admin-only unrelated API tool",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "light__arbitrary_tool",
+        "description": "Untrusted non-Assist tool under light namespace",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -233,13 +281,26 @@ def _make_mock_ha_assist_mcp(
 
 def test_canonical_name_and_recursive_nullable_ref_schema_sanitization() -> None:
     assert canonical_assist_tool_name("homeassistant__GetLiveContext") == "GetLiveContext"
+    assert canonical_assist_tool_name("llm__GetDateTime") == "GetDateTime"
     assert canonical_assist_tool_name("intent__HassTurnOn") == "HassTurnOn"
+    assert canonical_assist_tool_name("light__HassLightSet") == "HassLightSet"
+    assert canonical_assist_tool_name("media_player__HassMediaPause") == "HassMediaPause"
+    assert canonical_assist_tool_name("media_player__play_media") == "media_player__play_media"
+    assert (
+        canonical_assist_tool_name("climate__HassClimateSetTemperature")
+        == "HassClimateSetTemperature"
+    )
+    assert canonical_assist_tool_name("todo__HassListAddItem") == "HassListAddItem"
+    assert canonical_assist_tool_name("script__goodnight_routine") == "script__goodnight_routine"
     assert canonical_assist_tool_name("HassLightSet") == "HassLightSet"
+    assert canonical_assist_tool_name("homeassistant__call_action") is None
+    assert canonical_assist_tool_name("config__reload_config_entry") is None
+    assert canonical_assist_tool_name("light__arbitrary_tool") is None
     assert canonical_assist_tool_name("admin__RestartCore") is None
     assert canonical_assist_tool_name("delegate_task") is None
 
     # P2 #9: Nullable anyOf referencing a $defs object MUST retain its object properties.
-    sanitized = sanitize_mcp_schema_for_live(UPSTREAM_HA_2026_MCP_TOOLS[1]["inputSchema"])
+    sanitized = sanitize_mcp_schema_for_live(UPSTREAM_HA_2026_MCP_TOOLS[2]["inputSchema"])
     assert "$schema" not in sanitized
     assert "additionalProperties" not in sanitized
     assert sanitized["properties"]["extra"] == {
@@ -256,7 +317,7 @@ def test_canonical_name_and_recursive_nullable_ref_schema_sanitization() -> None
             description=t["description"],
             parameters=sanitize_mcp_schema_for_live(t["inputSchema"]),
         )
-        for t in UPSTREAM_HA_2026_MCP_TOOLS[:5]
+        for t in UPSTREAM_HA_2026_MCP_TOOLS[:9]
     ]
     cfg_dict = build_gemini_live_connect_config(
         LiveSessionConfig(
@@ -270,33 +331,43 @@ def test_canonical_name_and_recursive_nullable_ref_schema_sanitization() -> None
     assert validated.tools is not None
     first_tool = validated.tools[0]
     assert isinstance(first_tool, types.Tool)
-    assert len(first_tool.function_declarations or []) == 5
+    assert len(first_tool.function_declarations or []) == 9
 
 
 async def test_ha_assist_mcp_upstream_names_role_guards_and_multiline_sse() -> None:
-    """Covers P1 #1 (namespaced HA 2026 names), P1 #3 (namespace filter), P2 #6 (multi-line SSE)."""
+    """Covers real HA 2026.11.2 integration namespaces, admin rejection, and multi-line SSE."""
     persona = load_persona(REPO_PERSONA, env={})
     calls: list[dict[str, Any]] = []
     client = _make_mock_ha_assist_mcp(calls, use_multiline_sse=True, expire_once_after_init=True)
     try:
         owner_tools = await client.list_tools(config=persona.config, caller_role="owner")
         owner_names = {t.name for t in owner_tools}
-        # Reserved delegate_task AND non-Assist admin__RestartCore MUST be filtered out!
+        # Reserved delegate_task AND admin/non-Assist tools MUST be filtered out while real
+        # HA 2026.11.2 domain namespaces (light__, media_player__, climate__, todo__, script__)
+        # pass!
         assert owner_names == {
             "homeassistant__GetLiveContext",
+            "llm__GetDateTime",
             "intent__HassTurnOn",
-            "intent__HassLightSet",
+            "light__HassLightSet",
+            "media_player__HassMediaPause",
+            "climate__HassClimateSetTemperature",
             "intent__HassSetPosition",
-            "intent__HassListAddItem",
+            "todo__HassListAddItem",
+            "script__goodnight_routine",
         }
 
         guest_tools = await client.list_tools(config=persona.config, caller_role="guest")
         guest_names = {t.name for t in guest_tools}
-        # Guest sees upstream namespaced GetLiveContext, HassTurnOn, HassLightSet (NOT list/cover).
+        # Guest sees read-only + guest-allowlisted domains (light, climate, media_player),
+        # NOT todo/script/cover.
         assert guest_names == {
             "homeassistant__GetLiveContext",
+            "llm__GetDateTime",
             "intent__HassTurnOn",
-            "intent__HassLightSet",
+            "light__HassLightSet",
+            "media_player__HassMediaPause",
+            "climate__HassClimateSetTemperature",
         }
 
         # First call hits 404 stale session -> auto re-initializes and succeeds over multi-line SSE.
@@ -308,6 +379,26 @@ async def test_ha_assist_mcp_upstream_names_role_guards_and_multiline_sse() -> N
         )
         assert ctx_res["ok"] is True
         assert ctx_res["result"] == {"live_context": "Living Room: light.living_main is on"}
+
+        # Guest calling real HA 2026.11.2 light__HassLightSet & media_player__HassMediaPause
+        # preserves their exact upstream names on dispatch!
+        light_res = await client.call_tool(
+            "light__HassLightSet",
+            {"area": "客廳", "brightness": 50},
+            config=persona.config,
+            caller_role="guest",
+        )
+        assert light_res["ok"] is True
+        assert calls[-1]["name"] == "light__HassLightSet"
+
+        media_res = await client.call_tool(
+            "media_player__HassMediaPause",
+            {"area": "客廳"},
+            config=persona.config,
+            caller_role="guest",
+        )
+        assert media_res["ok"] is True
+        assert calls[-1]["name"] == "media_player__HassMediaPause"
 
         # Guest calling intent__HassTurnOn preserves exact upstream name & constrains domain!
         guest_on = await client.call_tool(
@@ -322,7 +413,7 @@ async def test_ha_assist_mcp_upstream_names_role_guards_and_multiline_sse() -> N
             calls[-1]["arguments"]["domain"] == persona.config.permissions.guest_allowlisted_domains
         )
 
-        # Guest attempting switch domain or list tool -> blocked before hitting HA!
+        # Guest attempting switch domain, todo list, or script -> blocked before hitting HA!
         prev_len = len(calls)
         denied_switch = await client.call_tool(
             "intent__HassTurnOn",
@@ -334,13 +425,22 @@ async def test_ha_assist_mcp_upstream_names_role_guards_and_multiline_sse() -> N
         assert "not allowlisted" in denied_switch["error"]
 
         denied_list = await client.call_tool(
-            "intent__HassListAddItem",
+            "todo__HassListAddItem",
             {"item": "milk", "name": "shopping"},
             config=persona.config,
             caller_role="guest",
         )
         assert denied_list["ok"] is False
         assert "not permitted" in denied_list["error"]
+
+        denied_script = await client.call_tool(
+            "script__goodnight_routine",
+            {},
+            config=persona.config,
+            caller_role="guest",
+        )
+        assert denied_script["ok"] is False
+        assert "not permitted" in denied_script["error"]
         assert len(calls) == prev_len
     finally:
         await client.aclose()
@@ -407,8 +507,8 @@ async def test_concurrent_cold_init_no_400_retry_notification_only_sse_and_disco
             client.list_tools(config=persona.config, caller_role="owner"),
             client.list_tools(config=persona.config, caller_role="guest"),
         )
-        assert len(r1) == 5
-        assert len(r2) == 3
+        assert len(r1) == 9
+        assert len(r2) == 6
         assert counts["initialize"] == 1
         assert counts["notifications/initialized"] == 1
         assert counts["tools/list"] == 1
@@ -466,3 +566,94 @@ async def test_concurrent_cold_init_no_400_retry_notification_only_sse_and_disco
         assert "401" in auth_client.last_discovery_error
     finally:
         await auth_client.aclose()
+
+
+async def test_jsonrpc_strict_id_and_handshake_404_session_recovery() -> None:
+    """Covers Round 2 P2 #6 (reject bool id & error:null) and P2 #7 (clear provisional session)."""
+    persona = load_persona(REPO_PERSONA, env={})
+
+    # P2 #6: Reject boolean id=True matching req_id=1 and error:null with no result (JSON & SSE).
+    for use_sse in (False, True):
+        for bad_payload in (
+            {"jsonrpc": "2.0", "id": True, "result": {"tools": []}},
+            {"jsonrpc": "2.0", "id": 1, "error": None},
+            {"jsonrpc": "2.0", "id": 1, "result": {}, "error": {"code": -1, "message": "both"}},
+        ):
+
+            def _bad_handler(
+                _request: httpx.Request,
+                payload: dict[str, Any] = bad_payload,
+                sse: bool = use_sse,
+            ) -> httpx.Response:
+                if sse:
+                    return httpx.Response(
+                        200,
+                        text=f"event: message\ndata: {json.dumps(payload)}\n\n",
+                        headers={"Content-Type": "text/event-stream"},
+                    )
+                return httpx.Response(200, json=payload)
+
+            bad_client = HomeAssistantAssistMcpClient(
+                base_url="http://ha.local:8123",
+                token="ha-secret",
+                transport=httpx.MockTransport(_bad_handler),
+            )
+            try:
+                tools = await bad_client.list_tools(config=persona.config, caller_role="owner")
+                assert tools == []
+                assert bad_client.last_discovery_error is not None
+            finally:
+                await bad_client.aclose()
+
+    # P2 #7: If initialize returns a session ID and notifications/initialized returns 404,
+    # the provisional session ID MUST be cleared so the next discovery recovers cleanly!
+    init_headers_seen: list[str | None] = []
+    notif_attempts = {"count": 0}
+
+    def _handshake_404_handler(request: httpx.Request) -> httpx.Response:
+        req = json.loads(request.content.decode("utf-8"))
+        method = req.get("method")
+        req_id = req.get("id")
+        if method == "initialize":
+            sid_header = request.headers.get("mcp-session-id")
+            init_headers_seen.append(sid_header)
+            if sid_header is not None:
+                return httpx.Response(404, json={"error": "Stale session ID on initialize"})
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2025-03-26"}},
+                headers={"Mcp-Session-Id": f"sid-{len(init_headers_seen)}"},
+            )
+        if method == "notifications/initialized":
+            notif_attempts["count"] += 1
+            if notif_attempts["count"] == 1:
+                return httpx.Response(404, json={"error": "Session vanished before initialized"})
+            return httpx.Response(202)
+        if method == "tools/list":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"tools": [UPSTREAM_HA_2026_MCP_TOOLS[0]]},
+                },
+            )
+        return httpx.Response(404)
+
+    recover_client = HomeAssistantAssistMcpClient(
+        base_url="http://ha.local:8123",
+        token="ha-secret",
+        transport=httpx.MockTransport(_handshake_404_handler),
+    )
+    try:
+        first_tools = await recover_client.list_tools(config=persona.config, caller_role="owner")
+        assert first_tools == []
+        assert recover_client.last_discovery_error is not None
+        assert recover_client._session_id is None
+
+        second_tools = await recover_client.list_tools(config=persona.config, caller_role="owner")
+        assert [t.name for t in second_tools] == ["homeassistant__GetLiveContext"]
+        assert recover_client.last_discovery_error is None
+        assert init_headers_seen == [None, None]
+    finally:
+        await recover_client.aclose()

@@ -1176,3 +1176,110 @@ async def test_bridge_wires_ha_native_mcp_fast_tools_and_executes_calls() -> Non
         assert "delegate_task" in owner_names_again
     finally:
         await bridge.close()
+
+
+async def test_bridge_role_change_during_reconnect_handshake_refreshes_session() -> None:
+    """Round 2 P2 #5: Owner -> Guest flip while reconnect handshake is paused must not leak."""
+    persona = load_persona(REPO_PERSONA, env={})
+    ledger = TaskLedger()
+    connect_started = asyncio.Event()
+    release_connect = asyncio.Event()
+    adapters: list[ScriptedFakeLiveAdapter] = []
+
+    class _PausedSecondConnectLive(ScriptedFakeLiveAdapter):
+        async def connect(self, config: LiveSessionConfig) -> None:
+            if self.instance_id == 2:
+                connect_started.set()
+                await release_connect.wait()
+            await super().connect(config)
+
+    def make_live() -> LiveVoiceAdapter:
+        inst = _PausedSecondConnectLive(len(adapters) + 1)
+        adapters.append(inst)
+        return inst
+
+    class _RoleAwareFakeHaMcp:
+        @property
+        def last_discovery_error(self) -> str | None:
+            return None
+
+        async def list_tools(
+            self,
+            *,
+            config: PersonaConfig,
+            caller_role: CallerRole,
+            force_refresh: bool = False,
+        ) -> list[ToolDeclaration]:
+            tools = [
+                ToolDeclaration(
+                    name="homeassistant__GetLiveContext",
+                    description="Context",
+                    parameters={"type": "object", "properties": {}},
+                ),
+                ToolDeclaration(
+                    name="light__HassLightSet",
+                    description="Light",
+                    parameters={"type": "object", "properties": {}},
+                ),
+            ]
+            if caller_role == "owner":
+                tools.append(
+                    ToolDeclaration(
+                        name="todo__HassListAddItem",
+                        description="Owner-only todo",
+                        parameters={"type": "object", "properties": {}},
+                    )
+                )
+            return tools
+
+        async def call_tool(
+            self,
+            name: str,
+            args: dict[str, Any],
+            *,
+            config: PersonaConfig,
+            caller_role: CallerRole,
+        ) -> dict[str, Any]:
+            return {"ok": True, "tool": name, "result": "ok"}
+
+    bridge = ConversationBridge(
+        conversation_id="c-role-during-reconnect",
+        caller_role="owner",
+        persona=persona,
+        ledger=ledger,
+        transport=_RecordingTransport(),
+        live_factory=make_live,
+        home_assist_mcp_executor=_RoleAwareFakeHaMcp(),
+        idle_check_interval_seconds=60.0,
+    )
+    await bridge.start()
+    try:
+        await bridge.wake()
+        live1 = adapters[0]
+        live1.push(SessionResumptionEvent(handle="owner-resume-handle", resumable=True))
+        live1.push(GoAwayEvent(time_left_seconds=1.0))
+
+        # Wait until replacement handshake (adapter #2, built for Owner) is paused in connect().
+        await asyncio.wait_for(connect_started.wait(), timeout=2.0)
+        assert bridge._live is None
+        assert bridge._reconnecting is True
+
+        # Switch Owner -> Guest while reconnect handshake is paused.
+        await bridge.apply_runtime_override(RuntimeOverrideMessage(simulated_role="guest"))
+
+        # Release the paused Owner handshake -> bridge MUST discard adapter #2 and open
+        # a fresh non-resumed Guest adapter #3 without delegate_task or owner-only tools!
+        release_connect.set()
+        await _wait_for(lambda: len(adapters) == 3 and not bridge._reconnecting)
+        live3 = adapters[2]
+        assert bridge._live is live3
+        assert live3.config is not None
+        assert live3.config.resumption_handle is None
+        final_tool_names = {t.name for t in live3.config.tools}
+        assert "delegate_task" not in final_tool_names
+        assert "todo__HassListAddItem" not in final_tool_names
+        assert "light__HassLightSet" in final_tool_names
+        assert "homeassistant__GetLiveContext" in final_tool_names
+        assert adapters[1].closed is True
+    finally:
+        await bridge.close()
