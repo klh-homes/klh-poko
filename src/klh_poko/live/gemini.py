@@ -163,6 +163,27 @@ def translate_gemini_server_message(msg: Any) -> list[LiveEvent]:
     return events
 
 
+def build_gemini_function_response(
+    *,
+    call_id: str,
+    name: str,
+    result: dict[str, Any],
+    scheduling: SchedulingMode | None = "WHEN_IDLE",
+    will_continue: bool | None = None,
+) -> Any:
+    """Build a ``google.genai.types.FunctionResponse`` with typed scheduling."""
+    from google.genai import types
+
+    sched_enum = types.FunctionResponseScheduling(scheduling) if scheduling is not None else None
+    return types.FunctionResponse(
+        id=call_id,
+        name=name,
+        response=dict(result),
+        scheduling=sched_enum,
+        will_continue=will_continue,
+    )
+
+
 class GeminiLiveAdapter(LiveVoiceAdapter):
     """Live voice adapter for Google Gemini 4 Live via ``google-genai``."""
 
@@ -212,16 +233,24 @@ class GeminiLiveAdapter(LiveVoiceAdapter):
         name: str,
         result: dict[str, Any],
         scheduling: SchedulingMode = "WHEN_IDLE",
+        will_continue: bool | None = None,
     ) -> None:
         if self._session is None:
             raise RuntimeError("GeminiLiveAdapter is not connected")
-        from google.genai import types
 
-        response_payload = dict(result)
         # Native Gemini response scheduling works at default / MINIMAL thinking.
-        if self._config is None or self._config.thinking_level == "MINIMAL":
-            response_payload["scheduling"] = scheduling
-        fn_resp = types.FunctionResponse(id=call_id, name=name, response=response_payload)
+        effective_scheduling: SchedulingMode | None = (
+            scheduling
+            if (self._config is None or self._config.thinking_level == "MINIMAL")
+            else None
+        )
+        fn_resp = build_gemini_function_response(
+            call_id=call_id,
+            name=name,
+            result=result,
+            scheduling=effective_scheduling,
+            will_continue=will_continue,
+        )
         await self._session.send_tool_response(function_responses=[fn_resp])
 
     async def events(self) -> AsyncIterator[LiveEvent]:

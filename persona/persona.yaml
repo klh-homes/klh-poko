@@ -28,7 +28,6 @@ brain:
     default_effort: medium
 
 home:
-  sonos_duck_volume: 0.15
   allowlisted_domains:
     - light
     - switch

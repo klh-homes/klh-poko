@@ -6,6 +6,8 @@ import hmac
 import json
 import secrets
 import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -24,28 +26,43 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
 from klh_poko import __version__
+from klh_poko.acp.agy import AgyAcpLauncher
+from klh_poko.acp.codex import CodexAcpLauncher
+from klh_poko.acp.manager import AcpBrainManager, AcpLauncher
 from klh_poko.audio.protocol import (
     BargeInMessage,
     CancelTaskMessage,
-    FlushCommand,
     HelloMessage,
     PlaybackAckMessage,
     RuntimeOverrideMessage,
     SleepRequestMessage,
-    StateEvent,
-    TaskLedgerEvent,
-    TranscriptEvent,
     WakeDetectedMessage,
     decode_client_audio_frame,
 )
 from klh_poko.config import LoadedPersona, ServerSettings, build_workspace_view, load_persona
-from klh_poko.conversation.coordinator import ConversationCoordinator
-from klh_poko.conversation.ledger import CallerRole, TaskLedger, TaskRecord
+from klh_poko.conversation.bridge import ConversationBridge
+from klh_poko.conversation.ledger import CallerRole, TaskLedger
+from klh_poko.home.ha_client import (
+    HomeAssistantClient,
+    HomeControlExecutor,
+    UnconfiguredHomeExecutor,
+)
+from klh_poko.live.base import LiveVoiceAdapter
+from klh_poko.live.gemini import GeminiLiveAdapter
 
 SESSION_COOKIE_NAME = "poko_session"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 WS_CLOSE_PROTOCOL_ERROR = 4400
 WS_CLOSE_UNAUTHORIZED = 4401
+WS_MAX_CLOSE_REASON_BYTES = 123
+
+
+def truncate_ws_close_reason(reason: str, max_bytes: int = WS_MAX_CLOSE_REASON_BYTES) -> str:
+    """Truncate a WebSocket close reason safely to at most ``max_bytes`` UTF-8 bytes."""
+    encoded = reason.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return reason
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def resolve_web_dir(configured: Path | None = None) -> Path | None:
@@ -68,41 +85,15 @@ class LoginRequest(BaseModel):
     token: str
 
 
-class _WebSocketSink:
-    def __init__(self, ws: WebSocket, ledger: TaskLedger, conversation_id: str) -> None:
+class _WsClientTransport:
+    def __init__(self, ws: WebSocket) -> None:
         self._ws = ws
-        self._ledger = ledger
-        self._conversation_id = conversation_id
 
-    async def send_flush(self, cmd: FlushCommand) -> None:
-        await self._ws.send_text(cmd.model_dump_json())
+    async def send_binary(self, data: bytes) -> None:
+        await self._ws.send_bytes(data)
 
-    async def deliver_task_report(self, record: TaskRecord) -> None:
-        await self._ws.send_text(
-            TranscriptEvent(
-                role="assistant",
-                text=record.result_text or record.error_text or f"Task {record.task_id} finished.",
-                final=True,
-            ).model_dump_json()
-        )
-        await self._emit_ledger()
-
-    async def cancel_brain_job(self, task_id: str) -> str | None:
-        return None
-
-    async def emit_state(self, event: StateEvent) -> None:
-        await self._ws.send_text(event.model_dump_json())
-
-    async def emit_wake_reminder(self, tasks: list[TaskRecord]) -> None:
-        summary = f"剛剛有 {len(tasks)} 個背景任務完成了，要聽結果嗎？"
-        await self._ws.send_text(
-            TranscriptEvent(role="assistant", text=summary, final=True).model_dump_json()
-        )
-        await self._emit_ledger()
-
-    async def _emit_ledger(self) -> None:
-        items = [r.to_dict() for r in self._ledger.list_for_conversation(self._conversation_id)]
-        await self._ws.send_text(TaskLedgerEvent(tasks=items).model_dump_json())
+    async def send_text(self, text: str) -> None:
+        await self._ws.send_text(text)
 
 
 def _constant_time_eq(a: str, b: str) -> bool:
@@ -112,6 +103,10 @@ def _constant_time_eq(a: str, b: str) -> bool:
 def create_app(
     settings: ServerSettings | None = None,
     persona: LoadedPersona | None = None,
+    *,
+    live_factory: Callable[[], LiveVoiceAdapter] | None = None,
+    brain_manager: AcpBrainManager | None = None,
+    home_executor: HomeControlExecutor | None = None,
 ) -> FastAPI:
     cfg = settings or ServerSettings()
     if cfg.poko_insecure_dev_mode and cfg.poko_host not in LOOPBACK_HOSTS:
@@ -124,7 +119,49 @@ def create_app(
     workspace_dir = build_workspace_view(loaded_persona, cfg.resolved_workspace_dir)
     web_dir = resolve_web_dir(cfg.poko_web_dir)
 
-    app = FastAPI(title="klh-poko", version=__version__)
+    # Wire real adapters automatically when credentials are configured, while allowing
+    # deterministic injection in L2/L3 tests.
+    effective_live_factory = live_factory
+    if effective_live_factory is None and cfg.gemini_api_key:
+        api_key = cfg.gemini_api_key
+        effective_live_factory = lambda: GeminiLiveAdapter(api_key=api_key)  # noqa: E731
+
+    effective_brain = brain_manager
+    if effective_brain is None:
+        launchers: dict[str, AcpLauncher] = {
+            "agy": AgyAcpLauncher(binary=cfg.poko_agy_bin, home_dir=cfg.resolved_agy_home),
+            "codex": CodexAcpLauncher(
+                binary=cfg.poko_codex_bin,
+                home_dir=cfg.resolved_codex_home,
+                openai_api_key=cfg.openai_api_key,
+            ),
+        }
+        effective_brain = AcpBrainManager(
+            launchers=launchers,
+            workspace_dir=workspace_dir,
+            mcp_servers=loaded_persona.enabled_mcp_servers(),
+            permission_timeout_seconds=loaded_persona.config.brain.permission_timeout_seconds,
+        )
+
+    owned_ha_client: HomeAssistantClient | None = None
+    effective_home: HomeControlExecutor
+    if home_executor is not None:
+        effective_home = home_executor
+    elif cfg.ha_url and cfg.ha_token:
+        owned_ha_client = HomeAssistantClient(base_url=cfg.ha_url, token=cfg.ha_token)
+        effective_home = owned_ha_client
+    else:
+        effective_home = UnconfiguredHomeExecutor()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if owned_ha_client is not None:
+                await owned_ha_client.aclose()
+
+    app = FastAPI(title="klh-poko", version=__version__, lifespan=lifespan)
     owner_sessions: set[str] = set()
     ledger = TaskLedger()
 
@@ -164,8 +201,10 @@ def create_app(
             "wake_word": loaded_persona.config.wake_word,
             "live_provider": loaded_persona.config.live.provider,
             "live_model": loaded_persona.config.live.model,
+            "live_configured": effective_live_factory is not None,
             "brain_adapter": loaded_persona.config.brain.default_adapter,
             "brain_model": loaded_persona.config.brain.default_model,
+            "ha_configured": not isinstance(effective_home, UnconfiguredHomeExecutor),
             "console_mounted": web_dir is not None,
         }
 
@@ -218,21 +257,24 @@ def create_app(
             auth_header=ws.headers.get("authorization"),
         )
         if role is None:
+            # Uvicorn rejects pre-accept closes as HTTP 403 on the wire; Starlette TestClient
+            # exposes WS_CLOSE_UNAUTHORIZED (4401). Both cleanly block unauthenticated clients.
             await ws.close(code=WS_CLOSE_UNAUTHORIZED, reason="Unauthorized")
             return
 
         await ws.accept()
         conv_id = f"conv-{uuid.uuid4().hex[:8]}"
-        sink = _WebSocketSink(ws, ledger, conv_id)
-        coordinator = ConversationCoordinator(
+        bridge = ConversationBridge(
             conversation_id=conv_id,
             caller_role=role,
-            sink=sink,
+            persona=loaded_persona,
             ledger=ledger,
-            idle_timeout_seconds=loaded_persona.config.live.idle_timeout_seconds,
-            guest_can_delegate=loaded_persona.config.permissions.guest_can_delegate,
+            transport=_WsClientTransport(ws),
+            live_factory=effective_live_factory,
+            brain_manager=effective_brain,
+            home_executor=effective_home,
         )
-        await sink.emit_state(coordinator.snapshot_state())
+        await bridge.start()
 
         try:
             while True:
@@ -243,13 +285,12 @@ def create_app(
                     try:
                         frame = decode_client_audio_frame(msg["bytes"])
                     except ValueError as exc:
-                        await ws.close(code=WS_CLOSE_PROTOCOL_ERROR, reason=str(exc))
+                        await ws.close(
+                            code=WS_CLOSE_PROTOCOL_ERROR,
+                            reason=truncate_ws_close_reason(str(exc)),
+                        )
                         return
-                    if (
-                        frame.stream_epoch == coordinator.stream_epoch
-                        and not coordinator.mic_active
-                    ):
-                        await coordinator.set_mic_active(True)
+                    await bridge.handle_client_audio(frame)
                     continue
 
                 raw_text = msg.get("text")
@@ -264,38 +305,41 @@ def create_app(
 
                     if msg_type == "hello":
                         HelloMessage.model_validate(payload)
-                        await coordinator.wake()
+                        await bridge.wake()
                     elif msg_type == "wake_detected":
                         WakeDetectedMessage.model_validate(payload)
-                        await coordinator.wake()
+                        await bridge.wake()
                     elif msg_type == "barge_in":
                         bi = BargeInMessage.model_validate(payload)
-                        await coordinator.handle_barge_in(played_sample_pos=bi.played_sample_pos)
+                        await bridge.handle_barge_in(played_sample_pos=bi.played_sample_pos)
                     elif msg_type == "playback_ack":
                         ack = PlaybackAckMessage.model_validate(payload)
-                        await coordinator.handle_playback_ack(
+                        await bridge.handle_playback_ack(
                             stream_epoch=ack.stream_epoch,
                             played_sample_pos=ack.played_sample_pos,
                             playback_active=ack.playback_active,
                         )
                     elif msg_type == "cancel_task":
                         ct = CancelTaskMessage.model_validate(payload)
-                        await coordinator.cancel_task(ct.task_id)
+                        await bridge.handle_cancel_task(ct.task_id)
                     elif msg_type == "sleep":
                         SleepRequestMessage.model_validate(payload)
-                        await coordinator.sleep()
+                        await bridge.sleep()
                     elif msg_type == "runtime_override":
                         ov = RuntimeOverrideMessage.model_validate(payload)
-                        if ov.simulated_role is not None and role == "owner":
-                            coordinator.caller_role = ov.simulated_role
-                            await sink.emit_state(coordinator.snapshot_state())
+                        await bridge.apply_runtime_override(ov)
                     else:
                         raise ValueError(f"Unsupported control message type: {msg_type!r}")
                 except (json.JSONDecodeError, ValidationError, ValueError) as exc:
-                    await ws.close(code=WS_CLOSE_PROTOCOL_ERROR, reason=str(exc)[:120])
+                    await ws.close(
+                        code=WS_CLOSE_PROTOCOL_ERROR,
+                        reason=truncate_ws_close_reason(str(exc)),
+                    )
                     return
         except WebSocketDisconnect:
             pass
+        finally:
+            await bridge.close()
 
     if web_dir is not None:
         app.mount("/static", StaticFiles(directory=str(web_dir)), name="static")

@@ -47,7 +47,6 @@ class BrainConfig(BaseModel):
 
 
 class HomeConfig(BaseModel):
-    sonos_duck_volume: float = Field(default=0.15, ge=0.0, le=1.0)
     allowlisted_domains: list[str] = Field(
         default_factory=lambda: ["light", "switch", "scene", "climate", "media_player"]
     )

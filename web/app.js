@@ -15,6 +15,9 @@ const els = {
   mPlayed: document.getElementById("mPlayed"),
   mFlush: document.getElementById("mFlush"),
   mState: document.getElementById("mState"),
+  liveThinking: document.getElementById("liveThinking"),
+  brainAdapter: document.getElementById("brainAdapter"),
+  brainEffort: document.getElementById("brainEffort"),
   simRole: document.getElementById("simRole"),
   loginDialog: document.getElementById("loginDialog"),
   loginForm: document.getElementById("loginForm"),
@@ -137,11 +140,23 @@ function connectWs() {
     sendJson({ type: "hello", satellite_id: "web-console", mode: "woke" });
   };
 
-  ws.onclose = (ev) => {
+  ws.onclose = async (ev) => {
     els.connDot.classList.remove("connected");
-    els.rolePill.textContent = ev.code === 4401 ? "unauthorized" : "disconnected";
     els.sleepBtn.disabled = true;
     els.interruptBtn.disabled = true;
+    if (ev.code === 4401) {
+      els.rolePill.textContent = "unauthorized";
+    } else if (ev.code === 1006) {
+      // Uvicorn maps pre-accept WS closes to HTTP 403 (browser sees 1006); verify via /api/status.
+      try {
+        const probe = await fetch("/api/status");
+        els.rolePill.textContent = probe.status === 401 ? "unauthorized" : "disconnected";
+      } catch {
+        els.rolePill.textContent = "disconnected";
+      }
+    } else {
+      els.rolePill.textContent = "disconnected";
+    }
     logLine("system", `WebSocket closed (${ev.code})`);
   };
 
@@ -210,7 +225,12 @@ async function startMic() {
     },
   });
   const src = audioCtx.createMediaStreamSource(mediaStream);
-  workletNode = new AudioWorkletNode(audioCtx, "poko-audio-processor");
+  workletNode = new AudioWorkletNode(audioCtx, "poko-audio-processor", {
+    processorOptions: {
+      streamEpoch,
+      playedSamplePos,
+    },
+  });
   workletNode.port.onmessage = (ev) => {
     if (ev.data.type === "playback_ack") {
       playedSamplePos = ev.data.playedSamplePos;
@@ -272,6 +292,12 @@ els.interruptBtn.onclick = () => {
 };
 
 els.sleepBtn.onclick = () => sendJson({ type: "sleep" });
+els.liveThinking.onchange = () =>
+  sendJson({ type: "runtime_override", live_thinking_level: els.liveThinking.value });
+els.brainAdapter.onchange = () =>
+  sendJson({ type: "runtime_override", brain_adapter: els.brainAdapter.value });
+els.brainEffort.onchange = () =>
+  sendJson({ type: "runtime_override", brain_effort: els.brainEffort.value });
 els.simRole.onchange = () =>
   sendJson({ type: "runtime_override", simulated_role: els.simRole.value });
 els.loginBtn.onclick = () => els.loginDialog.showModal();

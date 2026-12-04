@@ -124,18 +124,21 @@ def test_ws_audio_header_auth_and_barge_in_flush(tmp_path: Path) -> None:
         initial = ws.receive_json()
         assert initial["type"] == "state"
         assert initial["caller_role"] == "guest"
+        ledger_init = ws.receive_json()
+        assert ledger_init["type"] == "task_ledger"
 
         ws.send_json({"type": "hello", "satellite_id": "living-room-pi", "mode": "woke"})
         awake_state = ws.receive_json()
         assert awake_state["awake"] is True
 
-        # Send a valid 20ms PCM16 input frame (640 bytes).
+        # Send a loud 20ms PCM16 input frame (640 bytes, RMS > threshold).
+        loud_pcm = b"\xe8\x03" * (INPUT_FRAME_BYTES // 2)
         frame = AudioFrame(
             kind=FRAME_KIND_CLIENT_PCM16K,
             stream_epoch=0,
             seq=0,
             sample_pos=0,
-            pcm=b"\x00" * INPUT_FRAME_BYTES,
+            pcm=loud_pcm,
         )
         ws.send_bytes(encode_audio_frame(frame))
         mic_state = ws.receive_json()
@@ -179,6 +182,7 @@ def test_ws_audio_rejects_invalid_binary_frames_with_protocol_error(
         headers={"Authorization": "Bearer sat-secret"},
     ) as ws:
         ws.receive_json()  # initial state
+        ws.receive_json()  # initial task_ledger
         ws.send_bytes(bad_bytes)
         with pytest.raises(WebSocketDisconnect) as exc_info:
             ws.receive_json()
@@ -203,6 +207,7 @@ def test_ws_audio_rejects_malformed_control_messages_with_protocol_error(
         headers={"Authorization": "Bearer sat-secret"},
     ) as ws:
         ws.receive_json()  # initial state
+        ws.receive_json()  # initial task_ledger
         ws.send_text(bad_text)
         with pytest.raises(WebSocketDisconnect) as exc_info:
             ws.receive_json()

@@ -1,0 +1,659 @@
+"""End-to-end conversation bridge wiring /ws/audio, LiveVoiceAdapter, ACP, and Home."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import time
+from collections.abc import Callable
+from typing import Any, Literal, Protocol
+
+from klh_poko.acp.manager import AcpBrainManager
+from klh_poko.audio.protocol import (
+    FRAME_KIND_SERVER_PCM24K,
+    OUTPUT_FRAME_BYTES,
+    AudioFrame,
+    FlushCommand,
+    PcmAggregator,
+    RuntimeOverrideMessage,
+    StateEvent,
+    TaskLedgerEvent,
+    TranscriptEvent,
+    encode_audio_frame,
+    pcm16_rms,
+)
+from klh_poko.config import LoadedPersona
+from klh_poko.conversation.coordinator import ConversationCoordinator
+from klh_poko.conversation.ledger import CallerRole, TaskLedger, TaskRecord
+from klh_poko.home.ha_client import HomeControlExecutor, UnconfiguredHomeExecutor
+from klh_poko.home.tools import build_live_tool_declarations
+from klh_poko.live.base import (
+    AudioDeltaEvent,
+    DisconnectedEvent,
+    GoAwayEvent,
+    InterruptedEvent,
+    LiveSessionConfig,
+    LiveVoiceAdapter,
+    ModelIdleEvent,
+    SessionResumptionEvent,
+    ToolCallCancellationEvent,
+    ToolCallEvent,
+    TranscriptDeltaEvent,
+)
+
+DEFAULT_SPEECH_RMS_THRESHOLD = 250.0
+DEFAULT_SPEECH_HANGOVER_SECONDS = 0.6
+
+
+class ClientAudioTransport(Protocol):
+    """Transport abstraction over WebSocket (or fake test peer)."""
+
+    async def send_binary(self, data: bytes) -> None: ...
+
+    async def send_text(self, text: str) -> None: ...
+
+
+class ConversationBridge:
+    """Connects one client audio connection to LiveVoiceAdapter, ACP slow brain, and Home."""
+
+    def __init__(
+        self,
+        *,
+        conversation_id: str,
+        caller_role: CallerRole,
+        persona: LoadedPersona,
+        ledger: TaskLedger,
+        transport: ClientAudioTransport,
+        live_factory: Callable[[], LiveVoiceAdapter] | None = None,
+        brain_manager: AcpBrainManager | None = None,
+        home_executor: HomeControlExecutor | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        speech_rms_threshold: float = DEFAULT_SPEECH_RMS_THRESHOLD,
+        speech_hangover_seconds: float = DEFAULT_SPEECH_HANGOVER_SECONDS,
+        idle_check_interval_seconds: float = 0.5,
+        max_reconnect_attempts: int = 3,
+    ) -> None:
+        self.conversation_id = conversation_id
+        self._authenticated_role: CallerRole = caller_role
+        self._persona = persona
+        self._ledger = ledger
+        self._transport = transport
+        self._live_factory = live_factory
+        self._brain_manager = brain_manager
+        self._home_executor: HomeControlExecutor = home_executor or UnconfiguredHomeExecutor()
+        self._clock = clock
+        self._speech_rms_threshold = speech_rms_threshold
+        self._speech_hangover_seconds = speech_hangover_seconds
+        self._idle_check_interval = idle_check_interval_seconds
+        self._max_reconnect_attempts = max_reconnect_attempts
+
+        self.coordinator = ConversationCoordinator(
+            conversation_id=conversation_id,
+            caller_role=caller_role,
+            sink=self,
+            ledger=ledger,
+            idle_timeout_seconds=persona.config.live.idle_timeout_seconds,
+            guest_can_delegate=persona.config.permissions.guest_can_delegate,
+            clock=clock,
+        )
+
+        # Runtime overrides (Live takes effect on next connect; Brain on next job).
+        self._live_thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"] = (
+            persona.config.live.thinking_level
+        )
+        self._brain_adapter: Literal["agy", "codex"] = persona.config.brain.default_adapter
+        self._brain_model: str = persona.config.brain.default_model
+        self._brain_effort: str = persona.config.brain.default_effort
+
+        self._live: LiveVoiceAdapter | None = None
+        self._live_loop_task: asyncio.Task[None] | None = None
+        self._watchdog_task: asyncio.Task[None] | None = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+        self._resumption_handle: str | None = None
+        self._resumable: bool = False
+        self._reconnecting = False
+        self._closed = False
+        self._task_counter = 0
+
+        self._out_agg = PcmAggregator(OUTPUT_FRAME_BYTES)
+        self._out_seq = 0
+        self._out_sample_pos = 0
+        self._last_speech_at: float | None = None
+
+    # --- ConversationSink protocol implementation ---
+
+    async def send_flush(self, cmd: FlushCommand) -> None:
+        self._out_agg.reset()
+        self._out_seq = 0
+        await self._safe_send_json(cmd.model_dump_json())
+
+    async def deliver_task_report(self, record: TaskRecord) -> None:
+        summary = record.result_text or record.error_text or f"Task {record.task_id} finished."
+        if self._live is not None:
+            if record.provider_call_id is not None and not record.needs_fresh_context_delivery:
+                await self._live.send_tool_response(
+                    call_id=record.provider_call_id,
+                    name="delegate_task",
+                    result={
+                        "status": record.exec_status,
+                        "task_id": record.task_id,
+                        "result": summary,
+                    },
+                    scheduling="WHEN_IDLE",
+                    will_continue=False,
+                )
+            else:
+                await self._live.send_text_context(
+                    f"[Background task {record.task_id} ({record.description}) finished] "
+                    f"{summary}\nBriefly and naturally report this result to the user.",
+                    end_of_turn=True,
+                )
+        else:
+            await self._safe_send_json(
+                TranscriptEvent(role="assistant", text=summary, final=True).model_dump_json()
+            )
+            await self.coordinator.set_model_active(False)
+        await self.emit_task_ledger()
+
+    async def cancel_brain_job(self, task_id: str) -> str | None:
+        if self._brain_manager is None:
+            return None
+        return await self._brain_manager.cancel_job(task_id)
+
+    async def emit_state(self, event: StateEvent) -> None:
+        await self._safe_send_json(event.model_dump_json())
+
+    async def emit_wake_reminder(self, tasks: list[TaskRecord]) -> None:
+        summary = f"剛剛有 {len(tasks)} 個背景任務完成了，要聽結果嗎？"
+        await self._safe_send_json(
+            TranscriptEvent(role="assistant", text=summary, final=True).model_dump_json()
+        )
+        if self._live is not None:
+            desc_list = "; ".join(f"{t.task_id}: {t.description}" for t in tasks)
+            await self._live.send_text_context(
+                f"[System note: {len(tasks)} background task(s) finished while sleeping: "
+                f"{desc_list}. Briefly ask if the user wants to hear the results.]",
+                end_of_turn=True,
+            )
+        await self.emit_task_ledger()
+
+    async def emit_task_ledger(self) -> None:
+        items = [r.to_dict() for r in self._ledger.list_for_conversation(self.conversation_id)]
+        await self._safe_send_json(TaskLedgerEvent(tasks=items).model_dump_json())
+
+    # --- Client Lifecycle & Controls ---
+
+    async def start(self) -> None:
+        await self.emit_state(self.coordinator.snapshot_state())
+        await self.emit_task_ledger()
+        self._watchdog_task = asyncio.create_task(self._watchdog_loop())
+
+    async def wake(self) -> None:
+        if self._live is None and self._live_factory is not None:
+            await self._connect_live(resumption_handle=None)
+
+        await self.coordinator.wake()
+
+    async def sleep(self) -> None:
+        await self.coordinator.sleep()
+        await self._disconnect_live()
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._watchdog_task is not None:
+            self._watchdog_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._watchdog_task
+            self._watchdog_task = None
+
+        await self._disconnect_live()
+
+        for task in list(self._bg_tasks):
+            task.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+        self._bg_tasks.clear()
+
+    async def handle_client_audio(self, frame: AudioFrame) -> None:
+        if frame.stream_epoch != self.coordinator.stream_epoch:
+            return
+        if not self.coordinator.awake:
+            return
+
+        rms = pcm16_rms(frame.pcm)
+        now = self._clock()
+        if rms >= self._speech_rms_threshold:
+            self._last_speech_at = now
+            if not self.coordinator.mic_active:
+                await self.coordinator.set_mic_active(True)
+        elif (
+            self.coordinator.mic_active
+            and self._last_speech_at is not None
+            and (now - self._last_speech_at) >= self._speech_hangover_seconds
+        ):
+            await self.coordinator.set_mic_active(False)
+
+        live = self._live
+        if live is not None:
+            with contextlib.suppress(Exception):
+                await live.send_audio(frame.pcm)
+
+    async def handle_barge_in(self, *, played_sample_pos: int) -> None:
+        await self.coordinator.handle_barge_in(played_sample_pos=played_sample_pos)
+
+    async def handle_playback_ack(
+        self,
+        *,
+        stream_epoch: int,
+        played_sample_pos: int,
+        playback_active: bool,
+    ) -> None:
+        await self.coordinator.handle_playback_ack(
+            stream_epoch=stream_epoch,
+            played_sample_pos=played_sample_pos,
+            playback_active=playback_active,
+        )
+
+    async def handle_cancel_task(self, task_id: str) -> None:
+        await self.coordinator.cancel_task(task_id)
+        await self.emit_task_ledger()
+
+    async def apply_runtime_override(self, override: RuntimeOverrideMessage) -> None:
+        if override.live_thinking_level is not None:
+            self._live_thinking_level = override.live_thinking_level
+        if override.brain_adapter is not None:
+            self._brain_adapter = override.brain_adapter
+            if override.brain_model is None:
+                self._brain_model = (
+                    self._persona.config.brain.default_model
+                    if override.brain_adapter == "agy"
+                    else self._persona.config.brain.codex.default_model
+                )
+        if override.brain_model is not None:
+            self._brain_model = override.brain_model
+        if override.brain_effort is not None:
+            self._brain_effort = override.brain_effort
+        if override.simulated_role is not None and self._authenticated_role == "owner":
+            self.coordinator.caller_role = override.simulated_role
+            await self.emit_state(self.coordinator.snapshot_state())
+
+    # --- Live Provider Connection & Event Loop ---
+
+    def _build_live_config(self, *, resumption_handle: str | None) -> LiveSessionConfig:
+        return LiveSessionConfig(
+            model=self._persona.config.live.model,
+            voice=self._persona.config.live.voice,
+            system_instruction=self._persona.build_live_system_instruction(),
+            thinking_level=self._live_thinking_level,
+            tools=build_live_tool_declarations(
+                allow_delegation=self.coordinator.can_delegate_task()
+            ),
+            enable_context_compression=self._persona.config.live.enable_context_compression,
+            enable_session_resumption=self._persona.config.live.enable_session_resumption,
+            resumption_handle=resumption_handle,
+        )
+
+    async def _connect_live(self, *, resumption_handle: str | None) -> None:
+        if self._live_factory is None:
+            return
+        adapter = self._live_factory()
+        await adapter.connect(self._build_live_config(resumption_handle=resumption_handle))
+        self._live = adapter
+        self._live_loop_task = asyncio.create_task(self._consume_live_events(adapter))
+
+    async def _disconnect_live(self) -> None:
+        task = self._live_loop_task
+        self._live_loop_task = None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+        adapter = self._live
+        self._live = None
+        if adapter is not None:
+            with contextlib.suppress(Exception):
+                await adapter.close()
+
+    async def _consume_live_events(self, adapter: LiveVoiceAdapter) -> None:
+        needs_reconnect = False
+        async for ev in adapter.events():
+            if self._closed or self._live is not adapter:
+                return
+
+            if isinstance(ev, AudioDeltaEvent):
+                if not self.coordinator.model_active:
+                    await self.coordinator.set_model_active(True)
+                await self._send_pcm24k(ev.pcm24k)
+            elif isinstance(ev, TranscriptDeltaEvent):
+                await self._safe_send_json(
+                    TranscriptEvent(role=ev.role, text=ev.text, final=ev.final).model_dump_json()
+                )
+                if ev.role == "user" and ev.final and self.coordinator.mic_active:
+                    await self.coordinator.set_mic_active(False)
+            elif isinstance(ev, InterruptedEvent):
+                await self.coordinator.handle_barge_in(reason=ev.reason)
+            elif isinstance(ev, ModelIdleEvent):
+                await self._flush_pcm24k_remainder()
+                await self.coordinator.set_model_active(
+                    False,
+                    final_sample_pos=self._out_sample_pos,
+                )
+            elif isinstance(ev, ToolCallEvent):
+                self._spawn_bg(self._handle_tool_call(ev))
+            elif isinstance(ev, ToolCallCancellationEvent):
+                await self.coordinator.handle_provider_tool_cancellation(ev.call_ids)
+                await self.emit_task_ledger()
+            elif isinstance(ev, SessionResumptionEvent):
+                self._resumable = ev.resumable
+                if ev.handle is not None:
+                    self._resumption_handle = ev.handle
+            elif isinstance(ev, GoAwayEvent):
+                needs_reconnect = True
+                break
+            elif isinstance(ev, DisconnectedEvent):
+                needs_reconnect = self.coordinator.awake and not self._closed
+                break
+
+        if needs_reconnect and self.coordinator.awake and not self._closed:
+            await self._reconnect_live()
+
+    async def _reconnect_live(self) -> None:
+        if self._reconnecting or self._live_factory is None:
+            return
+        self._reconnecting = True
+        try:
+            old_adapter = self._live
+            self._live = None
+            if old_adapter is not None:
+                with contextlib.suppress(Exception):
+                    await old_adapter.close()
+
+            use_handle = self._resumption_handle if self._resumable else None
+            surviving_call_ids: set[str] = (
+                {
+                    r.provider_call_id
+                    for r in self._ledger.list_for_conversation(self.conversation_id)
+                    if r.provider_call_id is not None
+                }
+                if use_handle is not None
+                else set()
+            )
+
+            last_exc: Exception | None = None
+            for _attempt in range(self._max_reconnect_attempts):
+                try:
+                    await self._connect_live(resumption_handle=use_handle)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    use_handle = None
+                    surviving_call_ids = set()
+
+            if last_exc is not None:
+                await self._safe_send_json(
+                    TranscriptEvent(
+                        role="system",
+                        text=f"Live reconnect failed: {last_exc}",
+                        final=True,
+                    ).model_dump_json()
+                )
+                return
+
+            await self._safe_send_json(
+                TranscriptEvent(
+                    role="system",
+                    text=f"Live reconnected (resumed={use_handle is not None})",
+                    final=True,
+                ).model_dump_json()
+            )
+            # Reconcile detached call IDs and deliver any already-finished tasks once idle.
+            await self.coordinator.on_live_reconnected(surviving_call_ids=surviving_call_ids)
+            await self.emit_task_ledger()
+        finally:
+            self._reconnecting = False
+
+    # --- Tool Execution (off the audio loop) ---
+
+    async def _handle_tool_call(self, ev: ToolCallEvent) -> None:
+        if ev.name == "home_control":
+            result = await self._home_executor.execute_home_control(
+                ev.args,
+                config=self._persona.config,
+                caller_role=self.coordinator.caller_role,
+            )
+            if self._live is not None:
+                await self._live.send_tool_response(
+                    call_id=ev.call_id,
+                    name=ev.name,
+                    result=result,
+                    scheduling="INTERRUPT",
+                )
+            return
+
+        if ev.name == "delegate_task":
+            await self._handle_delegate_task(ev)
+            return
+
+        if ev.name == "cancel_task":
+            requested_id = str(ev.args.get("task_id", "latest"))
+            resolved_id = self._resolve_task_id(requested_id)
+            if resolved_id is None:
+                resp: dict[str, Any] = {"ok": False, "error": "No matching running task found"}
+            else:
+                rec = await self.coordinator.cancel_task(resolved_id)
+                await self.emit_task_ledger()
+                resp = {
+                    "ok": rec is not None,
+                    "task_id": resolved_id,
+                    "side_effect_note": rec.side_effect_note if rec else None,
+                }
+            if self._live is not None:
+                await self._live.send_tool_response(
+                    call_id=ev.call_id,
+                    name=ev.name,
+                    result=resp,
+                    scheduling="INTERRUPT",
+                )
+            return
+
+        if ev.name == "check_task_status":
+            requested = ev.args.get("task_id")
+            tasks = self._ledger.list_for_conversation(self.conversation_id)
+            if requested:
+                tasks = [t for t in tasks if t.task_id == str(requested)]
+            if self._live is not None:
+                await self._live.send_tool_response(
+                    call_id=ev.call_id,
+                    name=ev.name,
+                    result={"tasks": [t.to_dict() for t in tasks]},
+                    scheduling="INTERRUPT",
+                )
+            return
+
+        if self._live is not None:
+            await self._live.send_tool_response(
+                call_id=ev.call_id,
+                name=ev.name,
+                result={"ok": False, "error": f"Unknown tool: {ev.name}"},
+                scheduling="INTERRUPT",
+            )
+
+    async def _handle_delegate_task(self, ev: ToolCallEvent) -> None:
+        if not self.coordinator.can_delegate_task():
+            if self._live is not None:
+                await self._live.send_tool_response(
+                    call_id=ev.call_id,
+                    name=ev.name,
+                    result={
+                        "ok": False,
+                        "error": f"Delegation denied for role '{self.coordinator.caller_role}'",
+                    },
+                    scheduling="INTERRUPT",
+                )
+            return
+
+        if self._brain_manager is None:
+            if self._live is not None:
+                await self._live.send_tool_response(
+                    call_id=ev.call_id,
+                    name=ev.name,
+                    result={"ok": False, "error": "Slow brain ACP manager is not configured"},
+                    scheduling="INTERRUPT",
+                )
+            return
+
+        running_count = sum(
+            1
+            for t in self._ledger.list_for_conversation(self.conversation_id)
+            if t.exec_status == "running"
+        )
+        if running_count >= self._persona.config.brain.max_concurrent_jobs:
+            if self._live is not None:
+                await self._live.send_tool_response(
+                    call_id=ev.call_id,
+                    name=ev.name,
+                    result={"ok": False, "error": "Too many background tasks currently running"},
+                    scheduling="INTERRUPT",
+                )
+            return
+
+        self._task_counter += 1
+        task_id = f"t-{self._task_counter}"
+        prompt_text = str(ev.args.get("task", "")).strip()
+        effort = str(ev.args.get("effort") or self._brain_effort)
+        adapter = self._brain_adapter
+        model = self._brain_model
+
+        self.coordinator.register_task(
+            task_id=task_id,
+            description=prompt_text,
+            provider_call_id=ev.call_id,
+            adapter=adapter,
+            model=model,
+            effort=effort,
+        )
+        await self.emit_task_ledger()
+
+        # Acknowledge immediately (non-blocking) so Live keeps conversing while ACP runs.
+        if self._live is not None:
+            await self._live.send_tool_response(
+                call_id=ev.call_id,
+                name=ev.name,
+                result={"status": "accepted", "task_id": task_id},
+                scheduling="SILENT",
+                will_continue=True,
+            )
+
+        self._spawn_bg(
+            self._run_acp_job(
+                task_id=task_id,
+                prompt=prompt_text,
+                adapter=adapter,
+                model=model,
+                effort=effort,
+            )
+        )
+
+    async def _run_acp_job(
+        self,
+        *,
+        task_id: str,
+        prompt: str,
+        adapter: str,
+        model: str,
+        effort: str,
+    ) -> None:
+        assert self._brain_manager is not None
+        try:
+            res = await self._brain_manager.run_job(
+                job_id=task_id,
+                adapter=adapter,
+                prompt=prompt,
+                model=model,
+                effort=effort,
+            )
+            if res.stop_reason == "cancelled":
+                await self.emit_task_ledger()
+                return
+            await self.coordinator.on_task_completed(task_id, res.text or "(completed)")
+            await self.emit_task_ledger()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self.coordinator.on_task_failed(task_id, f"ACP job failed: {exc}")
+            await self.emit_task_ledger()
+
+    def _resolve_task_id(self, requested: str) -> str | None:
+        tasks = self._ledger.list_for_conversation(self.conversation_id)
+        if requested != "latest":
+            for t in tasks:
+                if t.task_id == requested:
+                    return t.task_id
+            return None
+        running = [t for t in tasks if t.exec_status == "running"]
+        return running[-1].task_id if running else None
+
+    # --- Audio Framing & Watchdog Helpers ---
+
+    async def _send_pcm24k(self, pcm24k: bytes) -> None:
+        epoch = self.coordinator.stream_epoch
+        for chunk in self._out_agg.push(pcm24k):
+            frame = AudioFrame(
+                kind=FRAME_KIND_SERVER_PCM24K,
+                stream_epoch=epoch,
+                seq=self._out_seq,
+                sample_pos=self._out_sample_pos,
+                pcm=chunk,
+            )
+            self._out_seq += 1
+            self._out_sample_pos += frame.sample_count
+            await self._transport.send_binary(encode_audio_frame(frame))
+
+    async def _flush_pcm24k_remainder(self) -> None:
+        rem = self._out_agg.flush_remainder()
+        if not rem:
+            return
+        # Pad trailing partial frame to exact 20ms (OUTPUT_FRAME_BYTES) for clean playout.
+        if len(rem) < OUTPUT_FRAME_BYTES:
+            rem = rem + (b"\x00" * (OUTPUT_FRAME_BYTES - len(rem)))
+        frame = AudioFrame(
+            kind=FRAME_KIND_SERVER_PCM24K,
+            stream_epoch=self.coordinator.stream_epoch,
+            seq=self._out_seq,
+            sample_pos=self._out_sample_pos,
+            pcm=rem,
+        )
+        self._out_seq += 1
+        self._out_sample_pos += frame.sample_count
+        await self._transport.send_binary(encode_audio_frame(frame))
+
+    async def _watchdog_loop(self) -> None:
+        try:
+            while not self._closed:
+                await asyncio.sleep(self._idle_check_interval)
+                now = self._clock()
+                if (
+                    self.coordinator.mic_active
+                    and self._last_speech_at is not None
+                    and (now - self._last_speech_at) >= self._speech_hangover_seconds
+                ):
+                    await self.coordinator.set_mic_active(False)
+                if await self.coordinator.check_idle_timeout():
+                    await self._disconnect_live()
+        except asyncio.CancelledError:
+            raise
+
+    async def _safe_send_json(self, payload: str) -> None:
+        if self._closed:
+            return
+        with contextlib.suppress(Exception):
+            await self._transport.send_text(payload)
+
+    def _spawn_bg(self, coro: Any) -> asyncio.Task[Any]:
+        task: asyncio.Task[Any] = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task

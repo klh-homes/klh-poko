@@ -1,39 +1,69 @@
 // AudioWorkletProcessor running at 24kHz native playback rate.
-// - Downsamples captured mic input from context sampleRate -> 16kHz PCM.
-// - Plays 24kHz server PCM frames at 1:1 rate (or resamples if OS ignores 24kHz hint).
+// - Downsamples captured mic input from context sampleRate -> 16kHz PCM while carrying
+//   fractional phase across process() blocks (zero dropped samples).
+// - Plays 24kHz server PCM frames at 1:1 rate (or phase-continuous resample if OS overrides).
+// - Accepts initial streamEpoch & playedSamplePos via processorOptions so restarting mic
+//   after an interrupt never silences valid audio.
 // - Counts rendered samples accurately and emits playback_ack on progress and queue drain.
 
 const TARGET_CAPTURE_RATE = 16000;
 const SERVER_PLAYBACK_RATE = 24000;
 const ACK_INTERVAL_SAMPLES = 4800; // ~200ms at 24kHz
 
-function resampleLinear(input, inRate, outRate) {
-  if (inRate === outRate || input.length === 0) {
-    return input.slice();
+class StreamingResampler {
+  constructor(inRate, outRate) {
+    this.inRate = inRate;
+    this.outRate = outRate;
+    this.ratio = inRate / outRate;
+    this.phase = 0;
+    this.prevSample = 0;
+    this.hasPrev = false;
   }
-  const ratio = inRate / outRate;
-  const outLen = Math.max(1, Math.floor(input.length / ratio));
-  const out = new Float32Array(outLen);
-  for (let i = 0; i < outLen; i++) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const a = input[idx];
-    const b = idx + 1 < input.length ? input[idx + 1] : a;
-    out[i] = a + (b - a) * frac;
+
+  reset() {
+    this.phase = 0;
+    this.prevSample = 0;
+    this.hasPrev = false;
   }
-  return out;
+
+  process(input) {
+    if (input.length === 0) {
+      return new Float32Array(0);
+    }
+    if (this.inRate === this.outRate) {
+      return input.slice();
+    }
+
+    const out = [];
+    let pos = this.phase;
+    while (pos < input.length) {
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const a = idx < 0 ? this.prevSample : input[idx];
+      const b = idx + 1 < input.length ? input[idx + 1] : a;
+      out.push(a + (b - a) * frac);
+      pos += this.ratio;
+    }
+    this.prevSample = input[input.length - 1];
+    this.hasPrev = true;
+    this.phase = pos - input.length;
+    return Float32Array.from(out);
+  }
 }
 
 class PokoAudioProcessor extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
-    this.streamEpoch = 0;
-    this.playedSamplePos = 0;
+    const opts = options?.processorOptions || {};
+    this.streamEpoch = Number(opts.streamEpoch || 0);
+    this.playedSamplePos = Number(opts.playedSamplePos || 0);
     this.samplesSinceAck = 0;
     this.wasPlaying = false;
     this.playQueue = [];
     this.playOffset = 0;
+
+    this.captureResampler = new StreamingResampler(sampleRate, TARGET_CAPTURE_RATE);
+    this.playbackResampler = new StreamingResampler(SERVER_PLAYBACK_RATE, sampleRate);
 
     this.port.onmessage = (event) => {
       const msg = event.data;
@@ -41,6 +71,7 @@ class PokoAudioProcessor extends AudioWorkletProcessor {
         this.streamEpoch = msg.streamEpoch;
         this.playQueue = [];
         this.playOffset = 0;
+        this.playbackResampler.reset();
         if (this.wasPlaying) {
           this.wasPlaying = false;
           this.samplesSinceAck = 0;
@@ -55,8 +86,10 @@ class PokoAudioProcessor extends AudioWorkletProcessor {
         if (msg.streamEpoch !== this.streamEpoch) {
           return; // Discard stale-epoch audio queued in transit
         }
-        const rendered = resampleLinear(msg.samples, SERVER_PLAYBACK_RATE, sampleRate);
-        this.playQueue.push(rendered);
+        const rendered = this.playbackResampler.process(msg.samples);
+        if (rendered.length > 0) {
+          this.playQueue.push(rendered);
+        }
       }
     };
   }
@@ -64,8 +97,10 @@ class PokoAudioProcessor extends AudioWorkletProcessor {
   process(inputs, outputs) {
     const input = inputs[0]?.[0];
     if (input && input.length > 0) {
-      const pcm16k = resampleLinear(input, sampleRate, TARGET_CAPTURE_RATE);
-      this.port.postMessage({ type: "capture", samples: pcm16k });
+      const pcm16k = this.captureResampler.process(input);
+      if (pcm16k.length > 0) {
+        this.port.postMessage({ type: "capture", samples: pcm16k });
+      }
     }
 
     const output = outputs[0]?.[0];
@@ -92,7 +127,6 @@ class PokoAudioProcessor extends AudioWorkletProcessor {
       }
 
       if (renderedThisBlock > 0) {
-        // Normalize played sample count to the 24kHz server playback domain.
         const serverSamples = Math.round((renderedThisBlock * SERVER_PLAYBACK_RATE) / sampleRate);
         this.playedSamplePos += serverSamples;
         this.samplesSinceAck += serverSamples;

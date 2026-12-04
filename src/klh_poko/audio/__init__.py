@@ -16,6 +16,7 @@ from klh_poko.audio.protocol import (
     decode_audio_frame,
     decode_client_audio_frame,
     encode_audio_frame,
+    pcm16_rms,
 )
 
 __all__ = [
@@ -34,4 +35,5 @@ __all__ = [
     "decode_audio_frame",
     "decode_client_audio_frame",
     "encode_audio_frame",
+    "pcm16_rms",
 ]

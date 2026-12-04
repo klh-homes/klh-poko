@@ -58,7 +58,7 @@ Every audio connection carries `caller_role` (`owner` | `guest`):
 ## Rollout Phases
 
 - **Phase 0**: Repo skeleton, core contracts, CI (L1/L2), and opt-in L4 runtime probe.
-- **Phase 1**: End-to-end Gemini 4 Live + `agy acp` loop with Web Console (second spoken command during running ACP job + Live reconnect survival + idle report delivery), allowlisted HA tools, Sonos ducking lease, and L3 synthetic audio replay.
+- **Phase 1**: End-to-end Gemini 4 Live + `agy acp` loop with Web Console (second spoken command during running ACP job + Live reconnect survival + idle report delivery), curated allowlisted HA REST tools, and L3 synthetic audio replay. (Wake-time Sonos ducking is intentionally kept out of Poko Core; if needed in Phase 4, HA automations can react to Poko wake/sleep state events.)
 - **Phase 2**: Full `codex-acp` support, dynamic model/effort switching, three cancellation paths, wake-up summary for sleep-retained tasks, full `mcp.json` & `skills/` wiring.
 - **Phase 3**: `openWakeWord` (`Hey Poko`) + multi-satellite confidence arbitration + `OpenAILiveAdapter` (`gpt-live-1.1`).
 - **Phase 4**: Ultra-thin Pi / Mini PC hardware satellite client + optional `sherpa-onnx` speaker verification.
