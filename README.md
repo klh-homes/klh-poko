@@ -20,8 +20,7 @@ It pairs a fast speech-to-speech Live Voice layer with an asynchronous, non-bloc
   - Unified `/ws/audio` LAN WebSocket carrying 20ms PCM frames (`16kHz` in / `24kHz` out) with `stream_epoch`, `seq`, `sample_pos`, and playback ACK.
   - Embedded static Web Debug Console (`/`) using browser `AudioWorklet` + WebRTC AEC, protected by `POKO_OWNER_TOKEN`.
 - **Smart Home**:
-  - Curated allowlisted fast HA tools on the Live surface; full `ha-mcp` behind ACP.
-  - Lease-based Sonos ducking (`SonosDuckingManager`) that relinquishes control if the user manually changes volume or regrouping.
+  - Curated allowlisted fast HA tools (`home_control`) on the Live surface; full `ha-mcp` behind ACP.
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design and rollout phases.
 
@@ -38,7 +37,7 @@ uv run klh-poko
 
 ## Testing Layers
 
-- **L1 Unit (`tests/unit/`)**: Monotonic-clock state machine, Task Ledger, Sonos ducking leases, 20ms PCM framing, persona loader. `$0`, runs in CI.
-- **L2 Protocol Contract (`tests/contract/`)**: Loopback WebSocket auth/framing + real fake ACP child process (NDJSON) testing barge-in flush, dynamic `configOptions`, `session/cancel`, bounded permission auto-deny, and subprocess I/O resilience. `$0`, runs in CI.
-- **L3 Audio Replay (`tests/audio/`, planned for Phase 1/3)**: Synthetic PCM and golden WAV replay harness. `$0`.
+- **L1 Unit (`tests/unit/`)**: Monotonic-clock state machine, Task Ledger, 20ms PCM framing, HA fast tools, persona loader. `$0`, runs in CI.
+- **L2 Protocol Contract (`tests/contract/`)**: Loopback WebSocket auth/framing + scripted Fake Live ↔ real fake ACP child process (NDJSON) testing end-to-end non-blocking delegation, second spoken command during ACP execution, `GoAway` reconnect reconciliation, `WHEN_IDLE` report delivery, 3 cancellation paths, and subprocess I/O resilience. `$0`, runs in CI.
+- **L3 Audio Replay (`tests/audio/`)**: Synthetic 16kHz/24kHz PCM replay harness testing speech RMS VAD, `<50ms` local barge-in flush, stale-epoch filtering, and playback ACK accounting. `$0`, runs in CI.
 - **L4 Live Probe (`tests/live/`)**: Opt-in real runtime verification (`uv run pytest -m live -o addopts="" -s`). Excluded by default and from CI.

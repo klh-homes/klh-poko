@@ -55,11 +55,42 @@ class ConversationCoordinator:
         self.stream_epoch: int = 0
         self.played_sample_pos: int = 0
         self.last_activity_at: float = self._clock()
+        self.delivery_suspended: bool = False
         self._speaking_task_id: str | None = None
 
     @property
     def is_idle(self) -> bool:
         return not self.mic_active and not self.model_active and not self.playback_active
+
+    def set_delivery_suspended(self, suspended: bool) -> None:
+        self.delivery_suspended = suspended
+
+    async def reset_for_live_disconnect(self) -> None:
+        """Clear lost provider turn/playback state and flush client playout on Live disconnect.
+
+        If a report was actively speaking when the provider dropped, settle it back to
+        ``pending`` (if 0 samples played) or ``partially_played`` so reconnect reconciliation
+        never strands subsequent reports, and bump ``stream_epoch`` + send ``flush`` so the
+        client drops stale queued audio from the dead session.
+        """
+        now = self._clock()
+        if self._speaking_task_id is not None:
+            speaking = self.ledger.get(self.conversation_id, self._speaking_task_id)
+            if speaking is not None and speaking.delivery_status == "speaking":
+                start = speaking.report_start_sample or 0
+                played = max(0, self.played_sample_pos - start)
+                speaking.played_samples = played
+                speaking.delivery_status = "partially_played" if played > 0 else "pending"
+                speaking.updated_at = now
+            self._speaking_task_id = None
+
+        self.stream_epoch += 1
+        self.model_active = False
+        self.playback_active = False
+        await self.sink.send_flush(
+            FlushCommand(stream_epoch=self.stream_epoch, reason="live_reconnect")
+        )
+        await self.sink.emit_state(self.snapshot_state())
 
     def can_delegate_task(self) -> bool:
         if self.caller_role == "owner":
@@ -142,7 +173,9 @@ class ConversationCoordinator:
         elif self._speaking_task_id is not None:
             record = self.ledger.get(self.conversation_id, self._speaking_task_id)
             if record is not None and final_sample_pos is not None:
-                record.report_end_sample = final_sample_pos
+                start = record.report_start_sample or 0
+                if final_sample_pos > start:
+                    record.report_end_sample = final_sample_pos
             self._maybe_settle_spoken_report()
 
         await self.sink.emit_state(self.snapshot_state())
@@ -169,8 +202,20 @@ class ConversationCoordinator:
         if not playback_active:
             await self.try_deliver_idle_reports()
 
+    async def settle_console_only_report(self, task_id: str) -> None:
+        """Settle a report delivered only as text when no Live audio adapter is attached."""
+        record = self.ledger.get(self.conversation_id, task_id)
+        if record is not None and record.delivery_status == "speaking":
+            record.delivery_status = "retained_in_console"
+            record.updated_at = self._clock()
+        if self._speaking_task_id == task_id:
+            self._speaking_task_id = None
+        self.model_active = False
+        await self.sink.emit_state(self.snapshot_state())
+        await self.try_deliver_idle_reports()
+
     def _maybe_settle_spoken_report(self) -> None:
-        """Mark the active report spoken only after generation AND full playback finish."""
+        """Mark the active report spoken only after generation AND actual playback finish."""
         if self._speaking_task_id is None or self.model_active or self.playback_active:
             return
         record = self.ledger.get(self.conversation_id, self._speaking_task_id)
@@ -178,13 +223,15 @@ class ConversationCoordinator:
             self._speaking_task_id = None
             return
         start = record.report_start_sample or 0
-        if record.report_end_sample is not None:
-            if self.played_sample_pos < record.report_end_sample:
-                return
-        elif self.played_sample_pos <= start:
-            # Wait for at least one playback ACK confirming audio actually played and drained.
+        # Never mark an unheard report spoken: require positive rendered sample progress.
+        if self.played_sample_pos <= start:
             return
-        record.played_samples = max(0, self.played_sample_pos - start)
+        if (
+            record.report_end_sample is not None
+            and self.played_sample_pos < record.report_end_sample
+        ):
+            return
+        record.played_samples = self.played_sample_pos - start
         record.delivery_status = "spoken"
         record.updated_at = self._clock()
         self._speaking_task_id = None
@@ -319,8 +366,13 @@ class ConversationCoordinator:
         return reconciled
 
     async def try_deliver_idle_reports(self) -> TaskRecord | None:
-        """Deliver one completed report when awake and mic, model, and playback are all idle."""
-        if not self.awake or not self.is_idle or self._speaking_task_id is not None:
+        """Deliver one completed report when awake, connected, and fully idle."""
+        if (
+            not self.awake
+            or self.delivery_suspended
+            or not self.is_idle
+            or self._speaking_task_id is not None
+        ):
             return None
         pending = self.ledger.pending_deliveries(self.conversation_id)
         if not pending:
@@ -329,11 +381,25 @@ class ConversationCoordinator:
         record = pending[0]
         record.delivery_status = "speaking"
         record.report_start_sample = self.played_sample_pos
+        record.report_end_sample = None
         record.updated_at = self._clock()
         self._speaking_task_id = record.task_id
         self.model_active = True
         self.last_activity_at = self._clock()
-        await self.sink.deliver_task_report(record)
+        try:
+            await self.sink.deliver_task_report(record)
+        except Exception:
+            # Delivery transport failure must NOT turn a completed job into failed;
+            # revert to pending so reconnect or the next idle boundary can retry it.
+            if self._speaking_task_id == record.task_id:
+                self._speaking_task_id = None
+            self.model_active = False
+            if record.delivery_status == "speaking":
+                record.delivery_status = "pending"
+                record.needs_fresh_context_delivery = True
+                record.updated_at = self._clock()
+            await self.sink.emit_state(self.snapshot_state())
+            return None
         return record
 
 

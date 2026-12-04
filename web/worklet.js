@@ -1,46 +1,78 @@
 // AudioWorkletProcessor running at 24kHz native playback rate.
-// - Downsamples captured mic input from context sampleRate -> 16kHz PCM.
-// - Plays 24kHz server PCM frames at 1:1 rate (or resamples if OS ignores 24kHz hint).
-// - Counts rendered samples accurately and emits playback_ack on progress and queue drain.
+// - Downsamples captured mic input from context sampleRate -> 16kHz PCM while carrying
+//   fractional phase across process() blocks (zero dropped samples).
+// - Tracks each server frame's exact ``startServerPos`` and ``serverSamples`` so
+//   ``playedSamplePos`` matches server coordinates accurately across flushes & resampling.
+// - Accepts initial streamEpoch & playedSamplePos via processorOptions so restarting mic
+//   after an interrupt never silences valid audio.
+// - Emits playback_ack on progress and queue drain, plus flush_rendered on first silent block.
 
 const TARGET_CAPTURE_RATE = 16000;
 const SERVER_PLAYBACK_RATE = 24000;
 const ACK_INTERVAL_SAMPLES = 4800; // ~200ms at 24kHz
 
-function resampleLinear(input, inRate, outRate) {
-  if (inRate === outRate || input.length === 0) {
-    return input.slice();
+class StreamingResampler {
+  constructor(inRate, outRate) {
+    this.inRate = inRate;
+    this.outRate = outRate;
+    this.ratio = inRate / outRate;
+    this.phase = 0;
+    this.prevSample = 0;
+    this.hasPrev = false;
   }
-  const ratio = inRate / outRate;
-  const outLen = Math.max(1, Math.floor(input.length / ratio));
-  const out = new Float32Array(outLen);
-  for (let i = 0; i < outLen; i++) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const a = input[idx];
-    const b = idx + 1 < input.length ? input[idx + 1] : a;
-    out[i] = a + (b - a) * frac;
+
+  reset() {
+    this.phase = 0;
+    this.prevSample = 0;
+    this.hasPrev = false;
   }
-  return out;
+
+  process(input) {
+    if (input.length === 0) {
+      return new Float32Array(0);
+    }
+    if (this.inRate === this.outRate) {
+      return input.slice();
+    }
+
+    const out = [];
+    let pos = this.phase;
+    while (pos < input.length) {
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const a = idx < 0 ? this.prevSample : input[idx];
+      const b = idx + 1 < input.length ? input[idx + 1] : a;
+      out.push(a + (b - a) * frac);
+      pos += this.ratio;
+    }
+    this.prevSample = input[input.length - 1];
+    this.hasPrev = true;
+    this.phase = pos - input.length;
+    return Float32Array.from(out);
+  }
 }
 
 class PokoAudioProcessor extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
-    this.streamEpoch = 0;
-    this.playedSamplePos = 0;
+    const opts = options?.processorOptions || {};
+    this.streamEpoch = Number(opts.streamEpoch || 0);
+    this.playedSamplePos = Number(opts.playedSamplePos || 0);
     this.samplesSinceAck = 0;
     this.wasPlaying = false;
+    this.pendingFlushAckEpoch = null;
     this.playQueue = [];
-    this.playOffset = 0;
+
+    this.captureResampler = new StreamingResampler(sampleRate, TARGET_CAPTURE_RATE);
+    this.playbackResampler = new StreamingResampler(SERVER_PLAYBACK_RATE, sampleRate);
 
     this.port.onmessage = (event) => {
       const msg = event.data;
       if (msg.type === "flush") {
         this.streamEpoch = msg.streamEpoch;
         this.playQueue = [];
-        this.playOffset = 0;
+        this.playbackResampler.reset();
+        this.pendingFlushAckEpoch = this.streamEpoch;
         if (this.wasPlaying) {
           this.wasPlaying = false;
           this.samplesSinceAck = 0;
@@ -55,8 +87,19 @@ class PokoAudioProcessor extends AudioWorkletProcessor {
         if (msg.streamEpoch !== this.streamEpoch) {
           return; // Discard stale-epoch audio queued in transit
         }
-        const rendered = resampleLinear(msg.samples, SERVER_PLAYBACK_RATE, sampleRate);
-        this.playQueue.push(rendered);
+        const rendered = this.playbackResampler.process(msg.samples);
+        if (rendered.length > 0) {
+          const serverSamples =
+            typeof msg.serverSamples === "number" ? msg.serverSamples : msg.samples.length;
+          const startServerPos =
+            typeof msg.samplePos === "number" ? msg.samplePos : this.playedSamplePos;
+          this.playQueue.push({
+            samples: rendered,
+            offset: 0,
+            startServerPos,
+            serverSamples,
+          });
+        }
       }
     };
   }
@@ -64,38 +107,51 @@ class PokoAudioProcessor extends AudioWorkletProcessor {
   process(inputs, outputs) {
     const input = inputs[0]?.[0];
     if (input && input.length > 0) {
-      const pcm16k = resampleLinear(input, sampleRate, TARGET_CAPTURE_RATE);
-      this.port.postMessage({ type: "capture", samples: pcm16k });
+      const pcm16k = this.captureResampler.process(input);
+      if (pcm16k.length > 0) {
+        this.port.postMessage({ type: "capture", samples: pcm16k });
+      }
     }
 
     const output = outputs[0]?.[0];
     if (output) {
       let outIdx = 0;
-      let renderedThisBlock = 0;
+      let renderedAny = false;
+      let prevPos = this.playedSamplePos;
+
       while (outIdx < output.length && this.playQueue.length > 0) {
         const chunk = this.playQueue[0];
-        const remaining = chunk.length - this.playOffset;
+        const remaining = chunk.samples.length - chunk.offset;
         const take = Math.min(remaining, output.length - outIdx);
         for (let i = 0; i < take; i++) {
-          output[outIdx + i] = chunk[this.playOffset + i];
+          output[outIdx + i] = chunk.samples[chunk.offset + i];
         }
         outIdx += take;
-        renderedThisBlock += take;
-        this.playOffset += take;
-        if (this.playOffset >= chunk.length) {
+        chunk.offset += take;
+        renderedAny = true;
+
+        const frac = chunk.samples.length > 0 ? chunk.offset / chunk.samples.length : 1;
+        const chunkPos = chunk.startServerPos + Math.round(frac * chunk.serverSamples);
+        if (chunkPos > this.playedSamplePos) {
+          this.playedSamplePos = chunkPos;
+        }
+
+        if (chunk.offset >= chunk.samples.length) {
           this.playQueue.shift();
-          this.playOffset = 0;
         }
       }
       for (; outIdx < output.length; outIdx++) {
         output[outIdx] = 0;
       }
 
-      if (renderedThisBlock > 0) {
-        // Normalize played sample count to the 24kHz server playback domain.
-        const serverSamples = Math.round((renderedThisBlock * SERVER_PLAYBACK_RATE) / sampleRate);
-        this.playedSamplePos += serverSamples;
-        this.samplesSinceAck += serverSamples;
+      if (this.pendingFlushAckEpoch !== null && !renderedAny) {
+        const epoch = this.pendingFlushAckEpoch;
+        this.pendingFlushAckEpoch = null;
+        this.port.postMessage({ type: "flush_rendered", streamEpoch: epoch });
+      }
+
+      if (renderedAny) {
+        this.samplesSinceAck += Math.max(0, this.playedSamplePos - prevPos);
         this.wasPlaying = true;
 
         if (this.playQueue.length === 0) {

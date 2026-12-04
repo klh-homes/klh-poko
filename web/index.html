@@ -15,6 +15,7 @@
     </div>
     <div class="top-actions">
       <button id="loginBtn" class="btn secondary">Login</button>
+      <button id="wakeBtn" class="btn secondary" disabled>Wake</button>
       <button id="sleepBtn" class="btn secondary" disabled>Sleep</button>
     </div>
   </header>
@@ -29,15 +30,15 @@
       <section class="panel">
         <h2>Runtime Controls</h2>
         <div class="field">
-          <label for="liveProvider">Live Provider (Phase 1/3)</label>
+          <label for="liveProvider">Live Provider (Phase 3: OpenAI)</label>
           <select id="liveProvider" disabled>
             <option value="gemini">Gemini 4 Live (gemini-4-live)</option>
             <option value="openai">OpenAI Live (gpt-live-1.1)</option>
           </select>
         </div>
         <div class="field">
-          <label for="liveThinking">Live Thinking (Phase 1)</label>
-          <select id="liveThinking" disabled>
+          <label for="liveThinking">Live Thinking (next conversation)</label>
+          <select id="liveThinking">
             <option value="MINIMAL">MINIMAL (native WHEN_IDLE)</option>
             <option value="LOW">LOW</option>
             <option value="MEDIUM">MEDIUM</option>
@@ -45,15 +46,15 @@
           </select>
         </div>
         <div class="field">
-          <label for="brainAdapter">Slow Brain ACP (Phase 1/2)</label>
-          <select id="brainAdapter" disabled>
+          <label for="brainAdapter">Slow Brain ACP (next job)</label>
+          <select id="brainAdapter">
             <option value="agy">agy acp (gemini-4-hydrogen)</option>
             <option value="codex">codex-acp (gpt-6.2-astra)</option>
           </select>
         </div>
         <div class="field">
-          <label for="brainEffort">Brain Effort (Phase 2)</label>
-          <select id="brainEffort" disabled>
+          <label for="brainEffort">Brain Effort (next job)</label>
+          <select id="brainEffort">
             <option value="low">low</option>
             <option value="medium">medium</option>
             <option value="high" selected>high</option>

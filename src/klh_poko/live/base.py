@@ -117,6 +117,7 @@ class LiveVoiceAdapter(ABC):
         name: str,
         result: dict[str, Any],
         scheduling: SchedulingMode = "WHEN_IDLE",
+        will_continue: bool | None = None,
     ) -> None: ...
 
     @abstractmethod

@@ -8,9 +8,13 @@ services:
     ports:
       - "8765:8765"
     volumes:
-      # Persona is mounted read-only; runtime state & isolated CLI homes share /state
+      # Persona is mounted read-only; runtime state & isolated CLI homes share /state.
+      # Mount your host ACP CLI binaries (e.g. agy / codex-acp) into /usr/local/bin or
+      # build a deployment image that includes them (set POKO_AGY_BIN / POKO_CODEX_BIN).
       - ./persona:/persona:ro
       - poko_state:/state
+      # - /usr/local/bin/agy:/usr/local/bin/agy:ro
+      # - /usr/local/bin/codex-acp:/usr/local/bin/codex-acp:ro
 
 volumes:
   poko_state:

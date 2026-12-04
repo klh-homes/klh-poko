@@ -113,6 +113,39 @@ def test_auth_fails_closed_when_tokens_missing_and_guards_insecure_dev_mode(tmp_
     )
     assert loopback_dev.get("/api/status").json()["caller_role"] == "owner"
 
+    # Cross-origin browser WebSocket MUST be rejected even in loopback insecure dev mode.
+    with pytest.raises(WebSocketDisconnect) as xorig_dev:
+        with loopback_dev.websocket_connect(
+            "/ws/audio",
+            headers={"Origin": "https://evil.example"},
+        ):
+            pass
+    assert xorig_dev.value.code == WS_CLOSE_UNAUTHORIZED
+
+
+def test_ws_origin_validation_blocks_cross_origin_cookie_and_allows_same_origin(
+    tmp_path: Path,
+) -> None:
+    client = _make_client(tmp_path)
+    assert client.post("/api/login", json={"token": "owner-secret"}).status_code == 200
+
+    # Cross-origin browser WS carrying owner cookie MUST be rejected.
+    with pytest.raises(WebSocketDisconnect) as xorig:
+        with client.websocket_connect(
+            "/ws/audio",
+            headers={"Origin": "https://evil.example"},
+        ):
+            pass
+    assert xorig.value.code == WS_CLOSE_UNAUTHORIZED
+
+    # Same-origin browser WS carrying owner cookie succeeds.
+    with client.websocket_connect(
+        "/ws/audio",
+        headers={"Origin": "http://testserver"},
+    ) as ws:
+        initial = ws.receive_json()
+        assert initial["caller_role"] == "owner"
+
 
 def test_ws_audio_header_auth_and_barge_in_flush(tmp_path: Path) -> None:
     client = _make_client(tmp_path)
@@ -124,18 +157,21 @@ def test_ws_audio_header_auth_and_barge_in_flush(tmp_path: Path) -> None:
         initial = ws.receive_json()
         assert initial["type"] == "state"
         assert initial["caller_role"] == "guest"
+        ledger_init = ws.receive_json()
+        assert ledger_init["type"] == "task_ledger"
 
         ws.send_json({"type": "hello", "satellite_id": "living-room-pi", "mode": "woke"})
         awake_state = ws.receive_json()
         assert awake_state["awake"] is True
 
-        # Send a valid 20ms PCM16 input frame (640 bytes).
+        # Send a loud 20ms PCM16 input frame (640 bytes, RMS > threshold).
+        loud_pcm = b"\xe8\x03" * (INPUT_FRAME_BYTES // 2)
         frame = AudioFrame(
             kind=FRAME_KIND_CLIENT_PCM16K,
             stream_epoch=0,
             seq=0,
             sample_pos=0,
-            pcm=b"\x00" * INPUT_FRAME_BYTES,
+            pcm=loud_pcm,
         )
         ws.send_bytes(encode_audio_frame(frame))
         mic_state = ws.receive_json()
@@ -179,6 +215,7 @@ def test_ws_audio_rejects_invalid_binary_frames_with_protocol_error(
         headers={"Authorization": "Bearer sat-secret"},
     ) as ws:
         ws.receive_json()  # initial state
+        ws.receive_json()  # initial task_ledger
         ws.send_bytes(bad_bytes)
         with pytest.raises(WebSocketDisconnect) as exc_info:
             ws.receive_json()
@@ -203,6 +240,7 @@ def test_ws_audio_rejects_malformed_control_messages_with_protocol_error(
         headers={"Authorization": "Bearer sat-secret"},
     ) as ws:
         ws.receive_json()  # initial state
+        ws.receive_json()  # initial task_ledger
         ws.send_text(bad_text)
         with pytest.raises(WebSocketDisconnect) as exc_info:
             ws.receive_json()

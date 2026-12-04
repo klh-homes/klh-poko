@@ -305,3 +305,90 @@ async def test_temporary_playback_underrun_does_not_mark_report_spoken() -> None
     )
     assert rec.delivery_status == "spoken"
     assert rec.played_samples == 4800
+
+
+async def test_silent_model_idle_with_zero_samples_does_not_mark_report_spoken() -> None:
+    """P2 #8: An unheard report with zero played samples MUST NOT be marked spoken."""
+    clock = FakeClock()
+    sink = FakeSink()
+    coord = ConversationCoordinator(
+        conversation_id="c1",
+        caller_role="owner",
+        sink=sink,
+        clock=clock,
+    )
+    await coord.wake()
+    coord.register_task(task_id="t1", description="Check status", provider_call_id="call-1")
+    await coord.on_task_completed("t1", "All green")
+
+    rec = coord.ledger.get("c1", "t1")
+    assert rec is not None and rec.delivery_status == "speaking"
+
+    # Model goes idle with final_sample_pos == report_start_sample (0 audio emitted).
+    await coord.set_model_active(False, final_sample_pos=0)
+    assert rec.delivery_status == "speaking"
+    assert rec.played_samples == 0
+
+    # Even a playback_ack at 0 samples must not settle an unheard report as spoken.
+    await coord.handle_playback_ack(
+        stream_epoch=coord.stream_epoch,
+        played_sample_pos=0,
+        playback_active=False,
+    )
+    assert rec.delivery_status == "speaking"
+
+    # Once real audio plays and drains, it settles cleanly as spoken.
+    await coord.set_model_active(True)
+    await coord.set_model_active(False, final_sample_pos=960)
+    await coord.handle_playback_ack(
+        stream_epoch=coord.stream_epoch,
+        played_sample_pos=960,
+        playback_active=False,
+    )
+    assert rec.delivery_status == "spoken"
+    assert rec.played_samples == 960
+
+
+async def test_disconnect_flushes_epoch_and_delivery_error_reverts_to_pending() -> None:
+    """P1 #3 & P1 #4: Disconnect flushes playout; delivery transport error reverts to pending."""
+    clock = FakeClock()
+    sink = FakeSink()
+    fail_once = True
+
+    async def flaky_deliver(record: TaskRecord) -> None:
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise ConnectionError("live socket closed")
+        sink.delivered.append(record.task_id)
+
+    sink.deliver_task_report = flaky_deliver  # type: ignore[method-assign]
+
+    coord = ConversationCoordinator(
+        conversation_id="c1",
+        caller_role="owner",
+        sink=sink,
+        clock=clock,
+    )
+    await coord.wake()
+    coord.register_task(task_id="t1", description="Audit logs", provider_call_id="call-1")
+
+    # Delivery raises ConnectionError -> job MUST remain completed & pending for retry!
+    await coord.on_task_completed("t1", "Audit clean")
+    rec = coord.ledger.get("c1", "t1")
+    assert rec is not None
+    assert rec.exec_status == "completed"
+    assert rec.delivery_status == "pending"
+    assert rec.needs_fresh_context_delivery is True
+    assert coord.model_active is False
+
+    # Reconnect reset bumps stream_epoch and sends live_reconnect flush.
+    await coord.reset_for_live_disconnect()
+    assert coord.stream_epoch == 1
+    assert sink.flushes[-1].stream_epoch == 1
+    assert sink.flushes[-1].reason == "live_reconnect"
+
+    # Next idle delivery retries and succeeds.
+    await coord.try_deliver_idle_reports()
+    assert sink.delivered == ["t1"]
+    assert rec.delivery_status == "speaking"

@@ -15,7 +15,9 @@ from klh_poko.audio.protocol import (
     PcmAggregator,
     decode_audio_frame,
     encode_audio_frame,
+    pcm16_rms,
 )
+from klh_poko.main import truncate_ws_close_reason
 
 
 def test_encode_decode_20ms_audio_frame() -> None:
@@ -81,3 +83,14 @@ def test_decode_rejects_truncated_or_odd_payload() -> None:
     )
     with pytest.raises(ValueError, match="even"):
         decode_audio_frame(bad_payload + b"\x00")
+
+
+def test_pcm16_rms_and_utf8_close_reason_truncation() -> None:
+    assert pcm16_rms(b"\x00" * INPUT_FRAME_BYTES) == 0.0
+    loud = b"\xe8\x03" * (INPUT_FRAME_BYTES // 2)  # int16 value +1000
+    assert pcm16_rms(loud) == pytest.approx(1000.0)
+
+    long_zh = "客廳燈光控制失敗原因說明" * 20
+    truncated = truncate_ws_close_reason(long_zh)
+    assert len(truncated.encode("utf-8")) <= 123
+    assert truncated  # valid UTF-8 non-empty prefix

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import array
+import math
 import struct
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -126,8 +128,27 @@ class PcmAggregator:
             del self._buf[: self._target_bytes]
         return chunks
 
+    def flush_remainder(self) -> bytes:
+        rem = bytes(self._buf)
+        self._buf.clear()
+        return rem
+
     def reset(self) -> None:
         self._buf.clear()
+
+
+def pcm16_rms(pcm: bytes) -> float:
+    """Compute root-mean-square amplitude of PCM16LE mono audio (0.0 to 32768.0)."""
+    if not pcm:
+        return 0.0
+    if len(pcm) % BYTES_PER_SAMPLE != 0:
+        raise ValueError("PCM16 payload length must be even")
+    samples = array.array("h")
+    samples.frombytes(pcm)
+    if not samples:
+        return 0.0
+    mean_sq = sum(s * s for s in samples) / len(samples)
+    return math.sqrt(mean_sq)
 
 
 # --- JSON control messages ---

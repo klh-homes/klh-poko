@@ -19,6 +19,7 @@ from klh_poko.live.base import (
 )
 from klh_poko.live.gemini import (
     GeminiLiveAdapter,
+    build_gemini_function_response,
     build_gemini_live_connect_config,
     translate_gemini_server_message,
 )
@@ -158,3 +159,28 @@ async def test_gemini_live_adapter_reads_multiple_turns_before_eof() -> None:
         ModelIdleEvent(),
         DisconnectedEvent(reason="eof"),
     ]
+
+
+def test_build_gemini_function_response_sets_typed_scheduling_field() -> None:
+    from google.genai import types
+
+    fn_silent = build_gemini_function_response(
+        call_id="c1",
+        name="delegate_task",
+        result={"status": "accepted", "task_id": "t-1"},
+        scheduling="SILENT",
+        will_continue=True,
+    )
+    assert fn_silent.scheduling == types.FunctionResponseScheduling.SILENT
+    assert fn_silent.will_continue is True
+    assert "scheduling" not in (fn_silent.response or {})
+
+    fn_idle = build_gemini_function_response(
+        call_id="c1",
+        name="delegate_task",
+        result={"status": "completed", "result": "ok"},
+        scheduling="WHEN_IDLE",
+        will_continue=False,
+    )
+    assert fn_idle.scheduling == types.FunctionResponseScheduling.WHEN_IDLE
+    assert fn_idle.will_continue is False
