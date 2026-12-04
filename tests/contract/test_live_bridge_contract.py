@@ -1109,7 +1109,7 @@ async def test_bridge_wires_ha_native_mcp_fast_tools_and_executes_calls() -> Non
         ledger=ledger,
         transport=_RecordingTransport(),
         live_factory=lambda: live,
-        home_mcp_executor=_FakeHaMcp(),
+        home_assist_mcp_executor=_FakeHaMcp(),
         idle_check_interval_seconds=60.0,
     )
     await bridge.start()

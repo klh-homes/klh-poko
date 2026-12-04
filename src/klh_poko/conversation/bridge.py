@@ -25,8 +25,8 @@ from klh_poko.audio.protocol import (
 from klh_poko.config import LoadedPersona
 from klh_poko.conversation.coordinator import ConversationCoordinator
 from klh_poko.conversation.ledger import CallerRole, TaskLedger, TaskRecord
+from klh_poko.home.ha_assist_mcp import HomeAssistMcpExecutor
 from klh_poko.home.ha_client import HomeControlExecutor, UnconfiguredHomeExecutor
-from klh_poko.home.ha_mcp import HomeMcpExecutor
 from klh_poko.home.tools import build_live_tool_declarations
 from klh_poko.live.base import (
     AudioDeltaEvent,
@@ -69,7 +69,7 @@ class ConversationBridge:
         live_factory: Callable[[], LiveVoiceAdapter] | None = None,
         brain_manager: AcpBrainManager | None = None,
         home_executor: HomeControlExecutor | None = None,
-        home_mcp_executor: HomeMcpExecutor | None = None,
+        home_assist_mcp_executor: HomeAssistMcpExecutor | None = None,
         clock: Callable[[], float] = time.monotonic,
         speech_rms_threshold: float = DEFAULT_SPEECH_RMS_THRESHOLD,
         speech_hangover_seconds: float = DEFAULT_SPEECH_HANGOVER_SECONDS,
@@ -84,8 +84,8 @@ class ConversationBridge:
         self._live_factory = live_factory
         self._brain_manager = brain_manager
         self._home_executor: HomeControlExecutor = home_executor or UnconfiguredHomeExecutor()
-        self._home_mcp_executor: HomeMcpExecutor | None = home_mcp_executor
-        self._active_ha_mcp_tools: set[str] = set()
+        self._home_assist_mcp_executor: HomeAssistMcpExecutor | None = home_assist_mcp_executor
+        self._active_assist_mcp_tools: set[str] = set()
         self._clock = clock
         self._speech_rms_threshold = speech_rms_threshold
         self._speech_hangover_seconds = speech_hangover_seconds
@@ -340,7 +340,7 @@ class ConversationBridge:
         resumption_handle: str | None,
         home_tools: list[ToolDeclaration] | None = None,
     ) -> LiveSessionConfig:
-        use_mcp_tools = self._home_mcp_executor is not None
+        use_assist_mcp_tools = self._home_assist_mcp_executor is not None
         return LiveSessionConfig(
             model=self._persona.config.live.model,
             voice=self._persona.config.live.voice,
@@ -348,8 +348,8 @@ class ConversationBridge:
             thinking_level=self._live_thinking_level,
             tools=build_live_tool_declarations(
                 allow_delegation=self.coordinator.can_delegate_task(),
-                home_tools=home_tools if use_mcp_tools else None,
-                include_legacy_home_control=not use_mcp_tools,
+                home_tools=home_tools if use_assist_mcp_tools else None,
+                include_legacy_home_control=not use_assist_mcp_tools,
             ),
             enable_context_compression=self._persona.config.live.enable_context_compression,
             enable_session_resumption=self._persona.config.live.enable_session_resumption,
@@ -360,14 +360,14 @@ class ConversationBridge:
         if self._live_factory is None:
             return None
         home_tools: list[ToolDeclaration] | None = None
-        if self._home_mcp_executor is not None:
-            home_tools = await self._home_mcp_executor.list_tools(
+        if self._home_assist_mcp_executor is not None:
+            home_tools = await self._home_assist_mcp_executor.list_tools(
                 config=self._persona.config,
                 caller_role=self.coordinator.caller_role,
             )
-            self._active_ha_mcp_tools = {t.name for t in home_tools}
+            self._active_assist_mcp_tools = {t.name for t in home_tools}
         else:
-            self._active_ha_mcp_tools = set()
+            self._active_assist_mcp_tools = set()
         adapter = self._live_factory()
         await adapter.connect(
             self._build_live_config(resumption_handle=resumption_handle, home_tools=home_tools)
@@ -639,8 +639,8 @@ class ConversationBridge:
             )
             return
 
-        if self._home_mcp_executor is not None and ev.name in self._active_ha_mcp_tools:
-            result = await self._home_mcp_executor.call_tool(
+        if self._home_assist_mcp_executor is not None and ev.name in self._active_assist_mcp_tools:
+            result = await self._home_assist_mcp_executor.call_tool(
                 ev.name,
                 ev.args,
                 config=self._persona.config,

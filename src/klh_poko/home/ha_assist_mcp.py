@@ -60,8 +60,8 @@ GENERIC_DOMAIN_ASSIST_TOOLS = frozenset({"HassTurnOn", "HassTurnOff", "HassToggl
 _ALLOWED_SCHEMA_TYPES = frozenset({"object", "string", "number", "integer", "boolean", "array"})
 
 
-class HomeMcpExecutor(Protocol):
-    """Protocol for fast-brain HA native MCP tool discovery and execution."""
+class HomeAssistMcpExecutor(Protocol):
+    """Protocol for fast-brain HA native Assist MCP tool discovery and execution."""
 
     async def list_tools(
         self,
@@ -180,13 +180,13 @@ def sanitize_mcp_schema_for_live(
     return out
 
 
-def is_ha_mcp_tool_allowed_for_role(
+def is_assist_mcp_tool_allowed_for_role(
     name: str,
     *,
     config: PersonaConfig,
     caller_role: CallerRole,
 ) -> bool:
-    """Return True if ``caller_role`` may see and invoke HA native MCP tool ``name``."""
+    """Return True if ``caller_role`` may see and invoke HA native Assist MCP tool ``name``."""
     if name in RESERVED_LIVE_TOOL_NAMES:
         return False
     if caller_role == "owner":
@@ -206,7 +206,7 @@ def is_ha_mcp_tool_allowed_for_role(
     return False
 
 
-def guard_ha_mcp_args_for_role(
+def guard_assist_mcp_args_for_role(
     name: str,
     args: dict[str, Any],
     *,
@@ -217,8 +217,8 @@ def guard_ha_mcp_args_for_role(
 
     Returns ``(safe_args, None)`` when allowed, or ``(None, error_message)`` when denied.
     """
-    if not is_ha_mcp_tool_allowed_for_role(name, config=config, caller_role=caller_role):
-        return None, f"HA MCP tool '{name}' is not permitted for role '{caller_role}'"
+    if not is_assist_mcp_tool_allowed_for_role(name, config=config, caller_role=caller_role):
+        return None, f"HA Assist MCP tool '{name}' is not permitted for role '{caller_role}'"
 
     if caller_role == "owner" or name not in GENERIC_DOMAIN_ASSIST_TOOLS:
         return dict(args), None
@@ -303,8 +303,8 @@ def _extract_tool_call_result(result: dict[str, Any]) -> Any:
         return joined
 
 
-class HomeAssistantMcpClient:
-    """Async Streamable HTTP client for Home Assistant's native ``/api/mcp`` server."""
+class HomeAssistantAssistMcpClient:
+    """Async Streamable HTTP client for Home Assistant's native Assist ``/api/mcp`` server."""
 
     def __init__(
         self,
@@ -451,7 +451,7 @@ class HomeAssistantMcpClient:
         declarations: list[ToolDeclaration] = []
         for item in raw_tools:
             name = str(item.get("name", "")).strip()
-            if not name or not is_ha_mcp_tool_allowed_for_role(
+            if not name or not is_assist_mcp_tool_allowed_for_role(
                 name,
                 config=config,
                 caller_role=caller_role,
@@ -481,7 +481,7 @@ class HomeAssistantMcpClient:
         caller_role: CallerRole,
     ) -> dict[str, Any]:
         """Invoke a Home Assistant native MCP tool with role-scoped guardrails."""
-        safe_args, error = guard_ha_mcp_args_for_role(
+        safe_args, error = guard_assist_mcp_args_for_role(
             name,
             args,
             config=config,

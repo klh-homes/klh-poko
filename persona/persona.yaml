@@ -29,9 +29,9 @@ brain:
 
 home:
   # Fast-brain smart-home backend:
-  #   "mcp"  = Home Assistant native /api/mcp (Assist Device Control + GetLiveContext)
-  #   "rest" = Legacy single home_control REST wrapper
-  mode: mcp
+  #   "assist_mcp" = Home Assistant native /api/mcp (Assist Device Control + GetLiveContext)
+  #   "rest"       = Legacy single home_control REST wrapper
+  mode: assist_mcp
   mcp_path: /api/mcp
   allowlisted_domains:
     - light

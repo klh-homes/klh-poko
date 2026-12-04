@@ -47,7 +47,7 @@ class BrainConfig(BaseModel):
 
 
 class HomeConfig(BaseModel):
-    mode: Literal["mcp", "rest"] = "mcp"
+    mode: Literal["assist_mcp", "rest"] = "assist_mcp"
     mcp_path: str = "/api/mcp"
     allowlisted_domains: list[str] = Field(
         default_factory=lambda: ["light", "switch", "scene", "climate", "media_player"]

@@ -10,9 +10,9 @@ import httpx
 from google.genai import types
 
 from klh_poko.config import load_persona
-from klh_poko.home.ha_mcp import (
-    HomeAssistantMcpClient,
-    guard_ha_mcp_args_for_role,
+from klh_poko.home.ha_assist_mcp import (
+    HomeAssistantAssistMcpClient,
+    guard_assist_mcp_args_for_role,
     sanitize_mcp_schema_for_live,
 )
 from klh_poko.live.base import LiveSessionConfig
@@ -78,12 +78,12 @@ SAMPLE_HA_MCP_TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def _make_mock_ha_mcp(
+def _make_mock_ha_assist_mcp(
     calls: list[dict[str, Any]],
     *,
     use_sse: bool = False,
     expire_once_after_init: bool = False,
-) -> HomeAssistantMcpClient:
+) -> HomeAssistantAssistMcpClient:
     state = {"session_id": "sid-1", "expired_once": False}
 
     def _encode_response(payload: dict[str, Any], *, sid: str | None = None) -> httpx.Response:
@@ -166,7 +166,7 @@ def _make_mock_ha_mcp(
 
         return httpx.Response(404)
 
-    return HomeAssistantMcpClient(
+    return HomeAssistantAssistMcpClient(
         base_url="http://ha.local:8123",
         token="ha-secret",
         transport=httpx.MockTransport(handler),
@@ -209,10 +209,10 @@ def test_sanitize_mcp_schema_validates_with_gemini_live_connect_config() -> None
     assert len(first_tool.function_declarations or []) == 4
 
 
-async def test_ha_mcp_client_discovers_filters_by_role_and_executes_tools() -> None:
+async def test_ha_assist_mcp_client_discovers_filters_by_role_and_executes_tools() -> None:
     persona = load_persona(REPO_PERSONA, env={})
     calls: list[dict[str, Any]] = []
-    client = _make_mock_ha_mcp(calls, use_sse=True, expire_once_after_init=True)
+    client = _make_mock_ha_assist_mcp(calls, use_sse=True, expire_once_after_init=True)
     try:
         owner_tools = await client.list_tools(config=persona.config, caller_role="owner")
         owner_names = {t.name for t in owner_tools}
@@ -271,9 +271,9 @@ async def test_ha_mcp_client_discovers_filters_by_role_and_executes_tools() -> N
         await client.aclose()
 
 
-def test_guard_ha_mcp_args_rejects_lock_for_guest() -> None:
+def test_guard_assist_mcp_args_rejects_lock_for_guest() -> None:
     persona = load_persona(REPO_PERSONA, env={})
-    safe_args, err = guard_ha_mcp_args_for_role(
+    safe_args, err = guard_assist_mcp_args_for_role(
         "HassTurnOff",
         {"name": "Front Door", "domain": "lock"},
         config=persona.config,
