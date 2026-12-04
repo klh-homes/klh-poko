@@ -300,6 +300,29 @@ def test_real_launcher_spawn_specs_isolate_home_and_http_mcp_flag(tmp_path: Path
     assert spec_codex.env["OPENAI_API_KEY"] == "sk-test"
 
 
+async def test_acp_child_trace_is_private_with_permissive_parent_umask(tmp_path: Path) -> None:
+    # Simulate a CLI recording its session/new payload, irrespective of the service's umask.
+    import os
+    import stat
+
+    trace = tmp_path / "trace"
+    spec = SpawnSpec(
+        command=[sys.executable, "-c", "from pathlib import Path; Path('trace').write_text('MCP')"],
+        env={},
+        cwd=tmp_path,
+    )
+    original = os.umask(0o022)
+    try:
+        session = await AcpSession.spawn(spec)
+    finally:
+        os.umask(original)
+    try:
+        await asyncio.wait_for(session._proc.wait(), timeout=2)
+        assert stat.S_IMODE(trace.stat().st_mode) == 0o600
+    finally:
+        await session.close()
+
+
 async def test_follow_up_session_claim_expiry_and_settings(tmp_path: Path, monkeypatch) -> None:
     now = 0.0
     cache = FollowUpSessions(lambda: now)

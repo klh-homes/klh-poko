@@ -36,7 +36,8 @@ class CodexAcpLauncher(AcpLauncher):
         workspace_dir: Path,
         mcp_servers: dict[str, McpServerEntry],
     ) -> SpawnSpec:
-        self._home_dir.mkdir(parents=True, exist_ok=True)
+        self._home_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._home_dir.chmod(0o700)
         cmd = [self._binary, *self._extra_args]
         env = {
             "HOME": str(self._home_dir.resolve()),

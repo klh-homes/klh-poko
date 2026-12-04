@@ -2,16 +2,20 @@
 
 **Poko** (`Hey Poko`) is a standalone, low-latency, full-duplex Live Voice Agent for `klh-homes`.
 
-It pairs a fast speech-to-speech Live Voice layer with an asynchronous, non-blocking **Agent Client Protocol (ACP)** slow brain so you can keep conversing naturally while complex tasks (MCP tools, skills, multi-step analysis) run in the background and report back when you pause.
+Poko handles the live conversation. 小蝸 runs background tasks through the Agent Client Protocol (ACP). Kirin and Lesley share the Owner login. Poko uses a name when the speaker identifies themselves.
+
+Poko answers general questions directly, uses Google Search for current public facts and tries HA Assist for simple device requests. When Assist cannot complete an owner's goal, Poko passes the goal, attempted operations and their results to 小蝸. 小蝸 checks uncertain side effects before acting. Ask for progress to hear the current task status, or ask a related follow-up to continue the earlier task.
+
+Poko speaks the concrete result when idle, including partial outcomes and failures. Waking the same conversation resumes any unheard results, one at a time. Household memories are available across new conversations through Hindsight.
 
 ## Architecture at a Glance
 
 - **Fast Brain (Live Voice Adapter)**:
   - Primary: **Gemini 4 Live** (`gemini-4-live`, default `MINIMAL` thinking for ~0.39s TTFA + native `WHEN_IDLE`, with `context_window_compression` & `session_resumption`).
   - Secondary (Phase 3): **OpenAI Live** (`gpt-live-1.1` via `/v1/live/sessions`, configurable).
-- **Slow Brain (ACP Manager — 1 session per concurrent job)**:
+- **小蝸 (one ACP session per concurrent job)**:
   - Primary: unmodified **`agy acp`** (Antigravity CLI running `gemini-4-hydrogen` / selectable model & effort).
-  - Secondary: **`codex-acp`** (OpenAI models & effort).
+  - Secondary: **`codex-acp`** (Terra with medium effort by default).
   - Dynamically discovers ACP `configOptions` after `session/new` (sets `model`, re-reads choices, sets `thought_level` / `reasoning_effort`, verifies effective value).
 - **Persona & Workspace (`persona/`)**:
   - Read-only mounted `persona.yaml`, `SOUL.md`, `AGENTS.md`, `mcp.json`, and `skills/`.
@@ -23,6 +27,12 @@ It pairs a fast speech-to-speech Live Voice layer with an asynchronous, non-bloc
   - Fast Live voice commands use Home Assistant's native Assist MCP (`/api/mcp/assist`, `home.mode: assist_mcp`) with Owner/Guest role guardrails (legacy REST `home_control` remains available via `home.mode: rest`); full community `ha-mcp` runs behind the ACP slow brain.
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design and rollout phases.
+
+## Household memory and HA skills
+
+Set `HINDSIGHT_MCP_URL` to the Streamable HTTP endpoint already scoped to the `shared-poko` bank, and `HINDSIGHT_MCP_TOKEN` to the household bearer. Both settings enable the optional `hindsight` server for 小蝸. The independent community HA server uses `HA_MCP_URL` and `HA_MCP_TOKEN`.
+
+The persona ships `skills/poko-family-memory/SKILL.md`. To supply HA best practices, mount the complete skill directory, including its references, read-only at `/persona/skills/home-assistant-best-practices` before startup. Both adapters use the generated workspace and receive the same enabled MCP servers in ACP `session/new`. ACP children create private files and run with dedicated, owner-accessible HOME directories.
 
 ## Quickstart (Local Dev)
 

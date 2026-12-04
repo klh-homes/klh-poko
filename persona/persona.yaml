@@ -24,7 +24,7 @@ brain:
   max_concurrent_jobs: 4
 
   codex:
-    default_model: gpt-6.2-astra
+    default_model: gpt-6.1-terra
     default_effort: medium
 
 home:

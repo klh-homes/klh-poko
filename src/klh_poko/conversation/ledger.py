@@ -40,6 +40,11 @@ class TaskRecord:
     updated_at: float = 0.0
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def report_intros(self) -> tuple[str, str]:
+        number = self.task_id.removeprefix("t-")
+        return f"小蝸任務 {number} 回報", f"Task {number} report"
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "conversation_id": self.conversation_id,
@@ -147,7 +152,7 @@ class TaskLedger:
             if r.exec_status in ("completed", "failed") and r.delivery_status == "pending"
         ]
 
-    def retained_for_wake_reminder(self, conversation_id: str) -> list[TaskRecord]:
+    def retained_deliveries(self, conversation_id: str) -> list[TaskRecord]:
         return [
             r
             for r in self.list_for_conversation(conversation_id)

@@ -18,6 +18,8 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from klh_poko.acp.manager import AcpBrainManager, AcpLauncher, SpawnSpec
 from klh_poko.audio.protocol import (
     FRAME_KIND_CLIENT_PCM16K,
@@ -269,7 +271,7 @@ async def test_phase1_milestone_second_command_reconnect_and_idle_delivery(tmp_p
         notices = [
             m
             for m in transport.texts
-            if m.get("role") == "system" and "t-1 完成" in m.get("text", "")
+            if m.get("role") == "system" and "t-1 回報" in m.get("text", "")
         ]
         assert len(notices) == 1
         assert "working...done" in notices[0]["text"]
@@ -277,11 +279,15 @@ async def test_phase1_milestone_second_command_reconnect_and_idle_delivery(tmp_p
 
         # 5. User finishes second utterance -> idle -> report delivered via fresh context on live2!
         live2.push(TranscriptDeltaEvent(role="user", text="關掉客廳燈", final=True))
+        live2.push(ModelIdleEvent())
         await _wait_for(lambda: len(live2.text_contexts) == 1)
         assert "working...done" in live2.text_contexts[0]
 
         # 6. live2 streams spoken report audio, finishes turn, client ACKs full playout -> spoken!
         #    (epoch 1 was barge-in flush; epoch 2 was GoAway live_reconnect flush)
+        live2.push(
+            TranscriptDeltaEvent(role="assistant", text="小蝸任務一回報，備份正常。", final=True)
+        )
         live2.push(AudioDeltaEvent(pcm24k=b"\x03\x04" * (OUTPUT_FRAME_BYTES // 2)))
         live2.push(ModelIdleEvent())
         await _wait_for(lambda: len(transport.binaries) == 2)
@@ -1288,5 +1294,114 @@ async def test_bridge_role_change_during_reconnect_handshake_refreshes_session()
         assert "light__HassLightSet" in final_tool_names
         assert "homeassistant__GetLiveContext" in final_tool_names
         assert adapters[1].closed is True
+    finally:
+        await bridge.close()
+
+
+async def test_wake_delivers_each_retained_outcome_only_after_its_playback_ack() -> None:
+    transport = _RecordingTransport()
+    adapters: list[ScriptedFakeLiveAdapter] = []
+
+    def make_live() -> LiveVoiceAdapter:
+        live = ScriptedFakeLiveAdapter(len(adapters))
+        adapters.append(live)
+        return live
+
+    bridge = ConversationBridge(
+        conversation_id="c-retained",
+        caller_role="owner",
+        persona=load_persona(REPO_PERSONA, env={}),
+        ledger=TaskLedger(),
+        transport=transport,
+        live_factory=make_live,
+    )
+    coord = bridge.coordinator
+    await bridge.start()
+    try:
+        await bridge.wake()
+        outcomes = ["備份校驗成功。", "客廳燈已關，廚房燈離線。", "查詢失敗，資料庫逾時。"]
+        records = [
+            coord.register_task(
+                task_id=f"t-{i}", description="家中任務", provider_call_id=f"old-{i}"
+            )
+            for i in range(3)
+        ]
+        await bridge.sleep()
+        await coord.on_task_completed(records[0].task_id, outcomes[0])
+        await coord.on_task_completed(records[1].task_id, outcomes[1])
+        await coord.on_task_failed(records[2].task_id, outcomes[2])
+        await bridge.wake()
+        live = adapters[-1]
+        for i, (record, outcome) in enumerate(zip(records, outcomes, strict=True)):
+            await _wait_for(lambda expected=i + 1: len(live.text_contexts) == expected)
+            assert outcome in live.text_contexts[-1]
+            assert record.delivery_status == "speaking"
+            live.push(
+                TranscriptDeltaEvent(
+                    role="assistant", text=f"小蝸任務{i}回報，{outcome}", final=True
+                )
+            )
+            live.push(AudioDeltaEvent(pcm24k=bytes(OUTPUT_FRAME_BYTES)))
+            live.push(ModelIdleEvent())
+            await _wait_for(lambda current=record: current.report_end_sample is not None)
+            assert record.delivery_status == "speaking"
+            await bridge.handle_playback_ack(
+                stream_epoch=coord.stream_epoch,
+                played_sample_pos=(i + 1) * 480,
+                playback_active=False,
+            )
+            assert record.delivery_status == "spoken"
+        assert live.tool_responses == []
+        await bridge.sleep()
+        await bridge.wake()
+        assert adapters[-1].text_contexts == []
+        assert all(r.played_samples == 480 for r in records)
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.parametrize("caller_role", ["owner", "guest"])
+async def test_assist_failure_preserves_attempt_and_owner_handoff_guidance(
+    caller_role: CallerRole, tmp_path: Path
+) -> None:
+    class FailedAssist:
+        last_discovery_error = None
+
+        async def list_tools(self, **kwargs: Any) -> list[ToolDeclaration]:
+            return [
+                ToolDeclaration(name="intent__HassTurnOff", description="Turn off", parameters={})
+            ]
+
+        async def call_tool(self, name: str, args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+            return {"ok": False, "error": "Timed out waiting for device confirmation"}
+
+    live = ScriptedFakeLiveAdapter(1)
+    bridge = ConversationBridge(
+        conversation_id="assist-failure",
+        caller_role=caller_role,
+        persona=load_persona(REPO_PERSONA, env={}),
+        ledger=TaskLedger(),
+        transport=_RecordingTransport(),
+        live_factory=lambda: live,
+        brain_manager=AcpBrainManager(launchers={}, workspace_dir=tmp_path, mcp_servers={}),
+        home_assist_mcp_executor=FailedAssist(),
+    )
+    await bridge.start()
+    try:
+        await bridge.wake()
+        live.push(
+            ToolCallEvent(call_id="ha-attempt", name="intent__HassTurnOff", args={"area": "客廳"})
+        )
+        await _wait_for(lambda: len(live.tool_responses) == 1)
+        response = live.tool_responses[0]
+        assert response["call_id"] == "ha-attempt"
+        result = response["result"]
+        assert not result["ok"]
+        assert "device confirmation" in result["error"]
+        if caller_role == "owner":
+            assert "delegate_task" in result["instruction"]
+            assert "side effects" in result["instruction"]
+        else:
+            assert "instruction" not in result
     finally:
         await bridge.close()

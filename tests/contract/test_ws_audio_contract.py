@@ -47,7 +47,7 @@ def test_codex_default_and_switch_back_to_agy(
     monkeypatch.setenv("POKO_BRAIN_ADAPTER", "codex")
     client = _make_client(tmp_path)
     health = client.get("/healthz").json()
-    assert (health["brain_adapter"], health["brain_model"]) == ("codex", "gpt-6.2-astra")
+    assert (health["brain_adapter"], health["brain_model"]) == ("codex", "gpt-6.1-terra")
     with client.websocket_connect(
         "/ws/audio", headers={"Authorization": "Bearer owner-secret"}
     ) as ws:

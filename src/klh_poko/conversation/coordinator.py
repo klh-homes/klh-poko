@@ -28,10 +28,18 @@ class ConversationSink(Protocol):
 
     async def emit_state(self, event: StateEvent) -> None: ...
 
-    async def emit_wake_reminder(self, tasks: list[TaskRecord]) -> None: ...
-
 
 REPORT_RESPONSE_TIMEOUT_SECONDS = 15.0
+_SPOKEN_DIGITS = str.maketrans(
+    dict(
+        zip("0123456789", "zero one two three four five six seven eight nine".split(), strict=True)
+    )
+)
+_TRANSCRIPT_CHARACTERS = str.maketrans("蜗务报零〇一二兩三四五六七八九", "蝸務報001223456789")
+
+
+def _spoken_words(text: str) -> str:
+    return "".join(ch for ch in text.casefold() if ch.isalnum()).translate(_TRANSCRIPT_CHARACTERS)
 
 
 class ConversationCoordinator:
@@ -65,6 +73,9 @@ class ConversationCoordinator:
         self.last_activity_at: float = self._clock()
         self.delivery_suspended: bool = False
         self._speaking_task_id: str | None = None
+        self._delivery_attempt: object | None = None
+        self._user_turn_started: float | None = None
+        self._report_transcript = ""
 
     @property
     def is_idle(self) -> bool:
@@ -81,17 +92,8 @@ class ConversationCoordinator:
         never strands subsequent reports, and bump ``stream_epoch`` + send ``flush`` so the
         client drops stale queued audio from the dead session.
         """
-        now = self._clock()
-        if self._speaking_task_id is not None:
-            speaking = self.ledger.get(self.conversation_id, self._speaking_task_id)
-            if speaking is not None and speaking.delivery_status == "speaking":
-                start = speaking.report_start_sample or 0
-                played = max(0, self.played_sample_pos - start)
-                speaking.played_samples = played
-                speaking.delivery_status = "partially_played" if played > 0 else "pending"
-                speaking.updated_at = now
-            self._speaking_task_id = None
-
+        self._interrupt_report()
+        self._user_turn_started = None
         self.stream_epoch += 1
         self.model_active = False
         self.playback_active = False
@@ -119,30 +121,26 @@ class ConversationCoordinator:
 
     async def wake(self) -> list[TaskRecord]:
         """Wake the conversation and surface any tasks retained while sleeping."""
+        if self.awake:
+            return []
         self.awake = True
         self.last_activity_at = self._clock()
+        retained = self.ledger.retained_deliveries(self.conversation_id)
+        for record in retained:
+            record.delivery_status = "pending"
+            record.needs_fresh_context_delivery = True
+            record.report_retried = False
         await self.sink.emit_state(self.snapshot_state())
-
-        retained = self.ledger.retained_for_wake_reminder(self.conversation_id)
-        if retained:
-            await self.sink.emit_wake_reminder(retained)
+        await self.try_deliver_idle_reports()
         return retained
 
     async def sleep(self) -> None:
-        """Transition conversation to sleep; settle speaking report and retain undelivered ones."""
+        """Settle speaking audio and retain undelivered results for the next wake."""
+        if not self.awake:
+            return
         now = self._clock()
-        if self._speaking_task_id is not None:
-            speaking = self.ledger.get(self.conversation_id, self._speaking_task_id)
-            if speaking is not None and speaking.delivery_status == "speaking":
-                start = speaking.report_start_sample or 0
-                played = max(0, self.played_sample_pos - start)
-                speaking.played_samples = played
-                speaking.delivery_status = (
-                    "partially_played" if played > 0 else "retained_in_console"
-                )
-                speaking.updated_at = now
-            self._speaking_task_id = None
-
+        self._interrupt_report()
+        self._user_turn_started = None
         self.awake = False
         self.mic_active = False
         self.model_active = False
@@ -150,6 +148,8 @@ class ConversationCoordinator:
         for record in self.ledger.pending_deliveries(self.conversation_id):
             record.delivery_status = "retained_in_console"
             record.updated_at = now
+        self.stream_epoch += 1
+        await self.sink.send_flush(FlushCommand(stream_epoch=self.stream_epoch, reason="sleep"))
         await self.sink.emit_state(self.snapshot_state())
 
     async def check_idle_timeout(self) -> bool:
@@ -165,14 +165,50 @@ class ConversationCoordinator:
         self.mic_active = active
         if active:
             self.last_activity_at = self._clock()
-            record = self._unanswered_report()
-            if record is not None:
-                record.delivery_status = "retained_in_console"
-                record.updated_at = self._clock()
-                self._speaking_task_id = None
+            self.note_user_turn()
         await self.sink.emit_state(self.snapshot_state())
         if not active:
             await self.try_deliver_idle_reports()
+
+    def note_user_turn(self) -> None:
+        # RMS hangover or a final input transcript ends capture before Gemini answers.
+        # Keep reports queued through the user's reply and its provider idle boundary.
+        self._user_turn_started = self._clock()
+        if self._speaking_task_id is not None:
+            record = self.ledger.get(self.conversation_id, self._speaking_task_id)
+            if record and self.played_sample_pos <= (record.report_start_sample or 0):
+                self._interrupt_report()
+
+    def note_output_transcript(self, text: str) -> None:
+        if self._speaking_task_id is not None and len(self._report_transcript) < 80:
+            self._report_transcript += _spoken_words(text)[:80]
+
+    def _is_report_turn(self, record: TaskRecord, *, require_result: bool = False) -> bool:
+        # PCM carries no call ID. Confirm the task-specific spoken introduction from
+        # the output transcription, which can precede or follow its PCM chunks.
+        chinese, english = record.report_intros
+        for intro in (chinese, english, english.translate(_SPOKEN_DIGITS)):
+            prefix = _spoken_words(intro)
+            if self._report_transcript.startswith(prefix):
+                return not require_result or len(self._report_transcript) > len(prefix)
+        return False
+
+    def _interrupt_report(self) -> None:
+        if self._speaking_task_id is None:
+            return
+        record = self.ledger.get(self.conversation_id, self._speaking_task_id)
+        self._speaking_task_id = None
+        if record is None or record.delivery_status != "speaking":
+            return
+        start = record.report_start_sample or 0
+        end = record.report_end_sample or self.sink.output_sample_pos
+        played = (
+            max(0, min(self.played_sample_pos, end) - start) if self._is_report_turn(record) else 0
+        )
+        record.played_samples = played
+        record.delivery_status = "partially_played" if played else "pending"
+        record.needs_fresh_context_delivery = True
+        record.updated_at = self._clock()
 
     async def set_model_active(
         self,
@@ -183,7 +219,9 @@ class ConversationCoordinator:
         self.model_active = active
         if active:
             self.last_activity_at = self._clock()
-        elif self._speaking_task_id is not None:
+        if not active and not self.mic_active:
+            self._user_turn_started = None
+        if not active and self._speaking_task_id is not None:
             record = self.ledger.get(self.conversation_id, self._speaking_task_id)
             if (
                 record is not None
@@ -191,7 +229,7 @@ class ConversationCoordinator:
                 and final_sample_pos is not None
             ):
                 start = record.report_start_sample or 0
-                if final_sample_pos > start:
+                if final_sample_pos > start and self._is_report_turn(record, require_result=True):
                     record.report_end_sample = final_sample_pos
                 else:
                     self._release_unheard_report(record)
@@ -250,8 +288,18 @@ class ConversationCoordinator:
         record.updated_at = self._clock()
 
     async def check_report_timeout(self) -> bool:
+        if (
+            self._user_turn_started is not None
+            and self.is_idle
+            and self._clock() - self._user_turn_started >= REPORT_RESPONSE_TIMEOUT_SECONDS
+        ):
+            # The provider can also stay silent after an interruption.
+            self._user_turn_started = None
+            return await self.try_deliver_idle_reports() is not None
         record = self._unanswered_report()
-        if record is None or self._clock() - record.updated_at < REPORT_RESPONSE_TIMEOUT_SECONDS:
+        if record is None:
+            return await self.try_deliver_idle_reports() is not None
+        if self._clock() - record.updated_at < REPORT_RESPONSE_TIMEOUT_SECONDS:
             return False
         self._release_unheard_report(record)
         await self.try_deliver_idle_reports()
@@ -286,15 +334,8 @@ class ConversationCoordinator:
         if played_sample_pos is not None:
             self.played_sample_pos = max(self.played_sample_pos, played_sample_pos)
 
-        if self._speaking_task_id is not None:
-            record = self.ledger.get(self.conversation_id, self._speaking_task_id)
-            if record is not None and record.delivery_status == "speaking":
-                start = record.report_start_sample or 0
-                record.played_samples = max(0, self.played_sample_pos - start)
-                record.delivery_status = "partially_played"
-                record.updated_at = self._clock()
-            self._speaking_task_id = None
-
+        self._interrupt_report()
+        self._user_turn_started = self._clock()
         self.stream_epoch += 1
         self.playback_active = False
         self.model_active = False
@@ -309,7 +350,9 @@ class ConversationCoordinator:
         if record is None:
             return None
         if record.exec_status in ("completed", "failed", "cancelled"):
-            if record.delivery_status == "pending":
+            if record.delivery_status in ("pending", "retained_in_console", "speaking"):
+                if self._speaking_task_id == task_id:
+                    self._speaking_task_id = None
                 record.delivery_status = "suppressed"
                 record.updated_at = self._clock()
             return record
@@ -405,6 +448,7 @@ class ConversationCoordinator:
             not self.awake
             or self.delivery_suspended
             or not self.is_idle
+            or self._user_turn_started is not None
             or self._speaking_task_id is not None
         ):
             return None
@@ -417,6 +461,9 @@ class ConversationCoordinator:
         record.report_start_sample = self.sink.output_sample_pos
         record.report_end_sample = None
         record.updated_at = self._clock()
+        self._report_transcript = ""
+        attempt = object()
+        self._delivery_attempt = attempt
         self._speaking_task_id = record.task_id
         self.last_activity_at = self._clock()
         try:
@@ -424,13 +471,8 @@ class ConversationCoordinator:
         except Exception:
             # Delivery transport failure must NOT turn a completed job into failed;
             # revert to pending so reconnect or the next idle boundary can retry it.
-            if self._speaking_task_id == record.task_id:
-                self._speaking_task_id = None
-            self.model_active = False
-            if record.delivery_status == "speaking":
-                record.delivery_status = "pending"
-                record.needs_fresh_context_delivery = True
-                record.updated_at = self._clock()
+            if self._speaking_task_id == record.task_id and self._delivery_attempt is attempt:
+                self._release_unheard_report(record)
             await self.sink.emit_state(self.snapshot_state())
             return None
         return record

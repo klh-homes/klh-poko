@@ -42,7 +42,7 @@ let captureCarry = new Int16Array(0);
 function logLine(role, text) {
   const div = document.createElement("div");
   div.className = `log-item ${role}`;
-  div.textContent = `[${role}] ${text}`;
+  div.textContent = `[${role === "assistant" ? "Poko" : role}] ${text}`;
   els.transcriptLog.appendChild(div);
   els.transcriptLog.scrollTop = els.transcriptLog.scrollHeight;
 }
@@ -77,7 +77,7 @@ function renderTasks(tasks) {
   if (!tasks.length) {
     const empty = document.createElement("p");
     empty.className = "muted";
-    empty.textContent = "No background tasks yet.";
+    empty.textContent = "目前沒有小蝸任務。";
     els.taskList.appendChild(empty);
     return;
   }

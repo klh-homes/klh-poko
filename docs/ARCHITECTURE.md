@@ -19,14 +19,16 @@ Every delegated background job is recorded in `TaskLedger`, keyed by `(conversat
 
 ### Three Cancellation Paths
 
-1. **Ordinary barge-in / "stop"**: Immediately increments `stream_epoch`, sends `flush` so the client AudioWorklet drops buffered and TCP-queued old-epoch audio, marks any currently-speaking task report as `partially_played`, and **preserves** unrelated running ACP jobs.
+1. **Ordinary barge-in / "stop"**: Immediately increments `stream_epoch`, sends `flush` so the client AudioWorklet drops buffered and TCP-queued old-epoch audio, returns an unheard report to the idle queue and marks a confirmed report with acknowledged audio as `partially_played`, and **preserves** unrelated running ACP jobs.
 2. **Explicit task cancellation ("cancel that task")**: Sends ACP `session/cancel` to the owning ACP session (1 ACP session per concurrent job), resolves any pending permission request as cancelled, and marks the task `cancelled` / `suppressed`.
 3. **Provider `toolCallCancellation`**: Cancels only the listed `provider_call_id`s and suppresses late reports.
 
 ### Reconnect & Sleep Continuity
 
 - On Gemini `GoAway` / reconnect, `resumable` may be `false` mid-turn or mid-tool-call. `TaskLedger.reconcile_reconnect()` checks which completed/undelivered tasks lost their original `provider_call_id` and schedules them for fresh-context delivery once idle—never blindly re-dispatching home actions with unknown side effects.
-- If a conversation sleeps before a background task completes, the result is retained in the Console Task Ledger (`retained_in_console`) and a short reminder is surfaced on the next wake.
+- If a conversation sleeps before a background task completes, the result is retained in the Console Task Ledger (`retained_in_console`) and requeued on the next wake of the same conversation. Poko delivers the actual outcome of each task in turn. Once playback is acknowledged, subsequent wakes skip that task.
+
+A user utterance holds report delivery through the reply's idle boundary. Gemini PCM frames have no task ID. Only one report is outstanding, and the bridge asks Poko to introduce that report with its task ID, for example “小蝸任務一回報” for `t-1`. The coordinator checks the output transcription for that introduction and requires the client to acknowledge the final sample of the same turn. An unrelated answer or acceptance acknowledgement leaves the task unheard. A silent or unconfirmed response gets one fresh-context retry before retention in the Console.
 
 ## 20ms LAN Audio Protocol (`/ws/audio`)
 
@@ -59,6 +61,6 @@ Every audio connection carries `caller_role` (`owner` | `guest`):
 
 - **Phase 0**: Repo skeleton, core contracts, CI (L1/L2), and opt-in L4 runtime probe.
 - **Phase 1**: End-to-end Gemini 4 Live + `agy acp` loop with Web Console (second spoken command during running ACP job + Live reconnect survival + idle report delivery), curated allowlisted HA REST tools, and L3 synthetic audio replay. (Wake-time Sonos ducking is intentionally kept out of Poko Core; if needed in Phase 4, HA automations can react to Poko wake/sleep state events.)
-- **Phase 2**: Full `codex-acp` support, dynamic model/effort switching, three cancellation paths, wake-up summary for sleep-retained tasks, full `mcp.json` & `skills/` wiring.
+- **Phase 2**: Full `codex-acp` support, dynamic model/effort switching, three cancellation paths, sequential wake delivery of sleep-retained results, full `mcp.json` & `skills/` wiring.
 - **Phase 3**: `openWakeWord` (`Hey Poko`) + multi-satellite confidence arbitration + `OpenAILiveAdapter` (`gpt-live-1.1`).
 - **Phase 4**: Ultra-thin Pi / Mini PC hardware satellite client + optional `sherpa-onnx` speaker verification.
