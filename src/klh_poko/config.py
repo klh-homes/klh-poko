@@ -33,7 +33,7 @@ class LiveConfig(BaseModel):
 
 
 class CodexBrainConfig(BaseModel):
-    default_model: str = "gpt-6.2-astra"
+    default_model: str = "gpt-6.1-terra"
     default_effort: str = "medium"
 
 
