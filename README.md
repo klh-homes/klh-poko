@@ -29,8 +29,10 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design and rollo
 
 ```bash
 cp .env.example .env
+# Set POKO_OWNER_TOKEN (e.g. `openssl rand -hex 32`) in .env before starting,
+# or for loopback-only dev set POKO_HOST=127.0.0.1 and POKO_INSECURE_DEV_MODE=true.
 uv sync --group dev
-uv run pytest -m "not live"
+uv run pytest
 uv run klh-poko
 ```
 

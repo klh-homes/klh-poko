@@ -22,6 +22,17 @@ def test_server_settings_derive_subpaths_from_state_dir(tmp_path: Path) -> None:
     assert override.resolved_codex_home == tmp_path / "state" / "codex-home"
 
 
+def test_env_example_ships_empty_auth_tokens() -> None:
+    env_example = Path(__file__).resolve().parents[2] / ".env.example"
+    lines = {
+        line.split("=", 1)[0].strip(): line.split("=", 1)[1].strip()
+        for line in env_example.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#") and "=" in line
+    }
+    assert lines.get("POKO_OWNER_TOKEN") == ""
+    assert lines.get("POKO_SATELLITE_TOKEN") == ""
+
+
 def test_load_repo_persona_and_build_workspace_view(tmp_path: Path) -> None:
     repo_persona = Path(__file__).resolve().parents[2] / "persona"
     persona = load_persona(

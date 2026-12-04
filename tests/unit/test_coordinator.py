@@ -266,3 +266,42 @@ async def test_reconnect_detaches_old_call_id_and_sleep_clears_speaking_task() -
     await coord.set_model_active(False)
     await coord.on_task_completed("t2", "Report 2")
     assert sink.delivered == ["t1", "t2"]
+
+
+async def test_temporary_playback_underrun_does_not_mark_report_spoken() -> None:
+    clock = FakeClock()
+    sink = FakeSink()
+    coord = ConversationCoordinator(
+        conversation_id="c1",
+        caller_role="owner",
+        sink=sink,
+        clock=clock,
+    )
+    await coord.wake()
+    coord.register_task(task_id="t1", description="Long summary", provider_call_id="call-1")
+    await coord.on_task_completed("t1", "Full spoken report.")
+
+    rec = coord.ledger.get("c1", "t1")
+    assert rec is not None and rec.delivery_status == "speaking"
+    assert coord.model_active is True
+
+    # First 20ms frame (480 samples) drains while model is still generating -> NOT spoken yet!
+    await coord.handle_playback_ack(
+        stream_epoch=coord.stream_epoch,
+        played_sample_pos=480,
+        playback_active=False,
+    )
+    assert rec.delivery_status == "speaking"
+
+    # Model finishes generating with final sample offset 4800 -> still waiting for playback.
+    await coord.set_model_active(False, final_sample_pos=4800)
+    assert rec.delivery_status == "speaking"
+
+    # Playback reaches final sample and drains -> now marked spoken.
+    await coord.handle_playback_ack(
+        stream_epoch=coord.stream_epoch,
+        played_sample_pos=4800,
+        playback_active=False,
+    )
+    assert rec.delivery_status == "spoken"
+    assert rec.played_samples == 4800

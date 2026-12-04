@@ -168,6 +168,7 @@ class AcpSession:
         self._on_chunk: Callable[[str], None] | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._terminal_error: Exception | None = None
         self._cancelled = False
 
         self.session_id: str | None = None
@@ -368,22 +369,32 @@ class AcpSession:
             await self.notify("session/cancel", {"sessionId": self.session_id})
 
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if self._terminal_error is not None:
+            raise self._terminal_error
         req_id = self._next_id
         self._next_id += 1
         fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[req_id] = fut
-        await self._write_json(
-            {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": method,
-                "params": params,
-            }
-        )
+        try:
+            await self._write_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": method,
+                    "params": params,
+                }
+            )
+        except Exception as exc:
+            self._pending.pop(req_id, None)
+            if not fut.done():
+                fut.cancel()
+            raise RuntimeError(f"ACP write failed: {exc}") from exc
         result = await fut
         return result if isinstance(result, dict) else {"value": result}
 
     async def notify(self, method: str, params: dict[str, Any]) -> None:
+        if self._terminal_error is not None:
+            raise self._terminal_error
         await self._write_json(
             {
                 "jsonrpc": "2.0",
@@ -455,18 +466,15 @@ class AcpSession:
         except Exception as exc:
             read_error = RuntimeError(f"ACP stdout reader failed: {exc}")
         finally:
-            # Fail waiting requests immediately BEFORE waiting for child exit so a
-            # wedged subprocess or oversized stdout line never deadlocks callers.
+            # Persist terminal error and fail waiting requests immediately BEFORE
+            # any await so in-flight and subsequent callers never hang after EOF.
             if read_error is not None:
-                self._fail_pending(read_error)
+                terminal_err: Exception = read_error
             else:
                 code = self._proc.returncode
-                if code is None:
-                    with contextlib.suppress(TimeoutError):
-                        code = await asyncio.wait_for(self._proc.wait(), timeout=0.5)
-                self._fail_pending(
-                    RuntimeError(f"ACP subprocess exited unexpectedly (code={code})")
-                )
+                terminal_err = RuntimeError(f"ACP subprocess exited unexpectedly (code={code})")
+            self._terminal_error = terminal_err
+            self._fail_pending(terminal_err)
 
     async def _handle_message(self, msg: dict[str, Any]) -> None:
         if "id" in msg and "method" not in msg:

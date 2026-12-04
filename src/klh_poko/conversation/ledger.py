@@ -33,6 +33,7 @@ class TaskRecord:
     side_effect_note: str | None = None
     needs_fresh_context_delivery: bool = False
     report_start_sample: int | None = None
+    report_end_sample: int | None = None
     played_samples: int = 0
     created_at: float = 0.0
     updated_at: float = 0.0

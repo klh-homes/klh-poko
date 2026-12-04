@@ -130,10 +130,21 @@ class ConversationCoordinator:
         if not active:
             await self.try_deliver_idle_reports()
 
-    async def set_model_active(self, active: bool) -> None:
+    async def set_model_active(
+        self,
+        active: bool,
+        *,
+        final_sample_pos: int | None = None,
+    ) -> None:
         self.model_active = active
         if active:
             self.last_activity_at = self._clock()
+        elif self._speaking_task_id is not None:
+            record = self.ledger.get(self.conversation_id, self._speaking_task_id)
+            if record is not None and final_sample_pos is not None:
+                record.report_end_sample = final_sample_pos
+            self._maybe_settle_spoken_report()
+
         await self.sink.emit_state(self.snapshot_state())
         if not active:
             await self.try_deliver_idle_reports()
@@ -151,18 +162,32 @@ class ConversationCoordinator:
         self.playback_active = playback_active
         if playback_active:
             self.last_activity_at = self._clock()
-        elif self._speaking_task_id is not None:
-            record = self.ledger.get(self.conversation_id, self._speaking_task_id)
-            if record is not None and record.delivery_status == "speaking":
-                start = record.report_start_sample or 0
-                record.played_samples = max(0, self.played_sample_pos - start)
-                record.delivery_status = "spoken"
-                record.updated_at = self._clock()
-            self._speaking_task_id = None
+        else:
+            self._maybe_settle_spoken_report()
 
         await self.sink.emit_state(self.snapshot_state())
         if not playback_active:
             await self.try_deliver_idle_reports()
+
+    def _maybe_settle_spoken_report(self) -> None:
+        """Mark the active report spoken only after generation AND full playback finish."""
+        if self._speaking_task_id is None or self.model_active or self.playback_active:
+            return
+        record = self.ledger.get(self.conversation_id, self._speaking_task_id)
+        if record is None or record.delivery_status != "speaking":
+            self._speaking_task_id = None
+            return
+        start = record.report_start_sample or 0
+        if record.report_end_sample is not None:
+            if self.played_sample_pos < record.report_end_sample:
+                return
+        elif self.played_sample_pos <= start:
+            # Wait for at least one playback ACK confirming audio actually played and drained.
+            return
+        record.played_samples = max(0, self.played_sample_pos - start)
+        record.delivery_status = "spoken"
+        record.updated_at = self._clock()
+        self._speaking_task_id = None
 
     # --- Three Cancellation Paths ---
 

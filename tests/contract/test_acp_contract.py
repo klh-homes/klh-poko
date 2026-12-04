@@ -241,6 +241,34 @@ async def test_acp_subprocess_crash_surfaces_cleanly(tmp_path: Path) -> None:
     assert mgr.active_job_ids == []
 
 
+async def test_acp_request_after_stdout_eof_rejects_immediately(tmp_path: Path) -> None:
+    spec = SpawnSpec(
+        command=[
+            sys.executable,
+            "-c",
+            "import os, time; os.close(1); time.sleep(5)",
+        ],
+        env={"PATH": ""},
+        cwd=tmp_path,
+    )
+    session = await AcpSession.spawn(spec)
+    try:
+        # Wait briefly for reader loop to observe stdout EOF while child still lives.
+        for _ in range(100):
+            if session._terminal_error is not None:
+                break
+            await asyncio.sleep(0.01)
+        assert session._terminal_error is not None
+
+        with pytest.raises(RuntimeError, match="exited unexpectedly"):
+            await asyncio.wait_for(
+                session.request("initialize", {"protocolVersion": 1}),
+                timeout=1.0,
+            )
+    finally:
+        await session.close()
+
+
 def test_real_launcher_spawn_specs_isolate_home_and_http_mcp_flag(tmp_path: Path) -> None:
     mcp = {
         "ha-mcp": McpServerEntry(
