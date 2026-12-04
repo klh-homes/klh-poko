@@ -19,6 +19,7 @@ const els = {
   liveThinking: document.getElementById("liveThinking"),
   brainAdapter: document.getElementById("brainAdapter"),
   brainEffort: document.getElementById("brainEffort"),
+  brainModel: document.getElementById("brainModel"),
   simRole: document.getElementById("simRole"),
   loginDialog: document.getElementById("loginDialog"),
   loginForm: document.getElementById("loginForm"),
@@ -72,6 +73,13 @@ function renderTasks(tasks) {
     desc.textContent = String(t.description ?? "");
     card.appendChild(desc);
 
+    if (t.model) {
+      const settings = document.createElement("div");
+      settings.className = "muted";
+      settings.textContent = [t.model, t.effort].filter(Boolean).join(" · ");
+      card.appendChild(settings);
+    }
+
     if (t.result_text) {
       const res = document.createElement("div");
       res.className = "muted";
@@ -88,6 +96,34 @@ function renderTasks(tasks) {
     }
     els.taskList.appendChild(card);
   }
+}
+
+// Console presets from the ACP config options of the deployed providers.
+// The job runner verifies the selected model and its effort with ACP on every job.
+const agyEfforts = ["low", "medium", "high", "xhigh"];
+const lunaEfforts = [...agyEfforts, "max"];
+const codexEfforts = [...lunaEfforts, "ultra"];
+const brainPresets = {
+  codex: {
+    "gpt-6.2-astra": codexEfforts,
+    "gpt-6.2-sol": codexEfforts,
+    "gpt-6.1-terra": codexEfforts,
+    "gpt-6-luna": lunaEfforts,
+    "gpt-5.6-luna": lunaEfforts,
+  },
+  agy: {
+    "gemini-4-neon": agyEfforts,
+    "gemini-4-hydrogen": agyEfforts,
+  },
+};
+
+function showChoices(select, choices, value) {
+  // Preserve custom persona defaults and avoid rebuilding an open dropdown on audio state updates.
+  const values = choices.includes(value) ? choices : [...choices, value];
+  if (select.length !== values.length || values.some((v, i) => select.options[i].value !== v)) {
+    select.replaceChildren(...values.map((v) => new Option(v, v)));
+  }
+  select.value = value;
 }
 
 function sendJson(obj) {
@@ -146,6 +182,8 @@ function connectWs() {
 
   ws.onclose = async (ev) => {
     els.connDot.classList.remove("connected");
+    els.brainAdapter.disabled = els.brainModel.disabled = els.brainEffort.disabled = true;
+    els.liveThinking.disabled = true;
     isAwake = false;
     els.wakeBtn.disabled = true;
     els.sleepBtn.disabled = true;
@@ -170,8 +208,17 @@ function connectWs() {
     if (typeof ev.data === "string") {
       const msg = JSON.parse(ev.data);
       if (msg.type === "state") {
-        if (msg.brain_adapter) els.brainAdapter.value = msg.brain_adapter;
-        if (msg.brain_effort) els.brainEffort.value = msg.brain_effort;
+        if (msg.brain_adapter && msg.brain_model && msg.brain_effort) {
+          const presets = brainPresets[msg.brain_adapter];
+          els.brainAdapter.value = msg.brain_adapter;
+          showChoices(els.brainModel, Object.keys(presets), msg.brain_model);
+          showChoices(els.brainEffort, presets[msg.brain_model] ?? [], msg.brain_effort);
+          els.brainAdapter.disabled = els.brainModel.disabled = els.brainEffort.disabled = false;
+        }
+        if (msg.live_thinking_level) {
+          els.liveThinking.value = msg.live_thinking_level;
+          els.liveThinking.disabled = false;
+        }
         streamEpoch = msg.stream_epoch;
         isAwake = Boolean(msg.awake);
         els.wakeBtn.disabled = isAwake;
@@ -321,8 +368,18 @@ els.wakeBtn.onclick = () => sendJson({ type: "wake_detected", confidence: 1.0 })
 els.sleepBtn.onclick = () => sendJson({ type: "sleep" });
 els.liveThinking.onchange = () =>
   sendJson({ type: "runtime_override", live_thinking_level: els.liveThinking.value });
-els.brainAdapter.onchange = () =>
+els.brainAdapter.onchange = () => {
+  els.brainModel.disabled = els.brainEffort.disabled = true;
   sendJson({ type: "runtime_override", brain_adapter: els.brainAdapter.value });
+};
+els.brainModel.onchange = () => {
+  const model = els.brainModel.value;
+  const efforts = brainPresets[els.brainAdapter.value][model] ?? [els.brainEffort.value];
+  const previous = els.brainEffort.value;
+  const effort = efforts.includes(previous) ? previous : efforts.at(-1);
+  showChoices(els.brainEffort, efforts, effort);
+  sendJson({ type: "runtime_override", brain_model: model, brain_effort: effort });
+};
 els.brainEffort.onchange = () =>
   sendJson({ type: "runtime_override", brain_effort: els.brainEffort.value });
 els.simRole.onchange = () =>

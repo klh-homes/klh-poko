@@ -185,6 +185,8 @@ class ConversationBridge:
         return await self._brain_manager.cancel_job(self._brain_job_key(task_id))
 
     async def emit_state(self, event: StateEvent) -> None:
+        event.brain_model = self._brain_model
+        event.live_thinking_level = self._live_thinking_level
         event.brain_adapter = self._brain_adapter
         event.brain_effort = self._brain_effort
         await self._safe_send_json(event.model_dump_json())
@@ -343,7 +345,15 @@ class ConversationBridge:
             self._brain_model = override.brain_model
         if override.brain_effort is not None:
             self._brain_effort = override.brain_effort
-        if override.brain_adapter is not None or override.brain_effort is not None:
+        if any(
+            value is not None
+            for value in (
+                override.brain_adapter,
+                override.brain_model,
+                override.brain_effort,
+                override.live_thinking_level,
+            )
+        ):
             await self.emit_state(self.coordinator.snapshot_state())
         if override.simulated_role is not None and self._authenticated_role == "owner":
             previous_role = self.coordinator.caller_role

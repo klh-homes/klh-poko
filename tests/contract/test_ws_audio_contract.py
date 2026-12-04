@@ -57,6 +57,23 @@ def test_codex_default_and_switch_back_to_agy(
         ws.send_json({"type": "runtime_override", "brain_adapter": "agy"})
         updated = ws.receive_json()
         assert (updated["brain_adapter"], updated["brain_effort"]) == ("agy", "high")
+        assert updated["brain_model"] == "gemini-4-hydrogen"
+        ws.send_json({"type": "runtime_override", "brain_model": "gemini-4-neon"})
+        assert ws.receive_json()["brain_model"] == "gemini-4-neon"
+        ws.send_json({"type": "runtime_override", "live_thinking_level": "HIGH"})
+        updated = ws.receive_json()
+        assert (updated["live_thinking_level"], updated["brain_effort"]) == ("HIGH", "high")
+        ws.send_json(
+            {
+                "type": "runtime_override",
+                "brain_adapter": "codex",
+                "brain_model": "gpt-6-luna",
+                "brain_effort": "low",
+            }
+        )
+        updated = ws.receive_json()
+        assert (updated["brain_model"], updated["brain_effort"]) == ("gpt-6-luna", "low")
+        assert updated["live_thinking_level"] == "HIGH"
 
 
 def test_healthz_console_routes_and_auth_boundaries(tmp_path: Path) -> None:
