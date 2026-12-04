@@ -51,7 +51,11 @@ def test_load_repo_persona_and_build_workspace_view(tmp_path: Path) -> None:
     assert persona.config.brain.default_adapter == "agy"
     assert persona.config.brain.default_model == "gemini-4-hydrogen"
     assert persona.mcp_servers["ha-mcp"].url == "http://ha-mcp.local:8080/mcp"
-    assert persona.enabled_mcp_servers() == {}  # disabled by default in repo template
+    # ha-mcp is enabled when HA_MCP_URL is configured, and skipped automatically when unset.
+    assert set(persona.enabled_mcp_servers()) == {"ha-mcp"}
+
+    persona_no_env = load_persona(repo_persona, env={})
+    assert persona_no_env.enabled_mcp_servers() == {}
 
     workspace = build_workspace_view(persona, tmp_path / "ws")
     agents_file = workspace / "AGENTS.md"

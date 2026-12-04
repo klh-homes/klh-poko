@@ -3,10 +3,7 @@
     "ha-mcp": {
       "transport": "http",
       "url": "${HA_MCP_URL}",
-      "headers": {
-        "Authorization": "Bearer ${HA_MCP_TOKEN}"
-      },
-      "enabled": false
+      "enabled": true
     },
     "hindsight": {
       "transport": "http",

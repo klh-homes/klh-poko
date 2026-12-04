@@ -47,6 +47,8 @@ class BrainConfig(BaseModel):
 
 
 class HomeConfig(BaseModel):
+    mode: Literal["assist_mcp", "rest"] = "assist_mcp"
+    mcp_path: str = "/api/mcp"
     allowlisted_domains: list[str] = Field(
         default_factory=lambda: ["light", "switch", "scene", "climate", "media_player"]
     )
@@ -105,7 +107,15 @@ class LoadedPersona(BaseModel):
         return "\n\n".join(p for p in parts if p)
 
     def enabled_mcp_servers(self) -> dict[str, McpServerEntry]:
-        return {name: entry for name, entry in self.mcp_servers.items() if entry.enabled}
+        return {
+            name: entry
+            for name, entry in self.mcp_servers.items()
+            if entry.enabled
+            and (
+                (entry.transport == "http" and bool(entry.url and entry.url.strip()))
+                or (entry.transport == "stdio" and bool(entry.command and entry.command.strip()))
+            )
+        }
 
 
 class ServerSettings(BaseSettings):

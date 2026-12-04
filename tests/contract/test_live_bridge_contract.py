@@ -40,6 +40,7 @@ from klh_poko.live.base import (
     SessionResumptionEvent,
     ToolCallCancellationEvent,
     ToolCallEvent,
+    ToolDeclaration,
     TranscriptDeltaEvent,
 )
 
@@ -1057,3 +1058,80 @@ async def test_bridge_ha_result_during_reconnect_handshake_queued_for_replacemen
         assert order_live.tool_responses[1]["will_continue"] is False
     finally:
         await order_bridge.close()
+
+
+async def test_bridge_wires_ha_native_mcp_fast_tools_and_executes_calls() -> None:
+    """Fast brain uses HA native /api/mcp tools instead of legacy home_control when configured."""
+    persona = load_persona(REPO_PERSONA, env={})
+    ledger = TaskLedger()
+    live = ScriptedFakeLiveAdapter(1)
+    mcp_calls: list[tuple[str, dict[str, Any], CallerRole]] = []
+
+    class _FakeHaMcp:
+        async def list_tools(
+            self,
+            *,
+            config: PersonaConfig,
+            caller_role: CallerRole,
+            force_refresh: bool = False,
+        ) -> list[ToolDeclaration]:
+            return [
+                ToolDeclaration(
+                    name="GetLiveContext",
+                    description="Get current exposed entity states.",
+                    parameters={"type": "object", "properties": {}},
+                ),
+                ToolDeclaration(
+                    name="HassTurnOff",
+                    description="Turn off a device.",
+                    parameters={
+                        "type": "object",
+                        "properties": {"area": {"type": "string"}},
+                    },
+                ),
+            ]
+
+        async def call_tool(
+            self,
+            name: str,
+            args: dict[str, Any],
+            *,
+            config: PersonaConfig,
+            caller_role: CallerRole,
+        ) -> dict[str, Any]:
+            mcp_calls.append((name, args, caller_role))
+            return {"ok": True, "tool": name, "result": "Turned off living room lights"}
+
+    bridge = ConversationBridge(
+        conversation_id="c-ha-mcp",
+        caller_role="owner",
+        persona=persona,
+        ledger=ledger,
+        transport=_RecordingTransport(),
+        live_factory=lambda: live,
+        home_assist_mcp_executor=_FakeHaMcp(),
+        idle_check_interval_seconds=60.0,
+    )
+    await bridge.start()
+    try:
+        await bridge.wake()
+        assert live.config is not None
+        tool_names = {t.name for t in live.config.tools}
+        assert "GetLiveContext" in tool_names
+        assert "HassTurnOff" in tool_names
+        assert "home_control" not in tool_names
+        assert "delegate_task" in tool_names
+
+        live.push(
+            ToolCallEvent(
+                call_id="ha-mcp-1",
+                name="HassTurnOff",
+                args={"area": "客廳"},
+            )
+        )
+        await _wait_for(lambda: len(live.tool_responses) == 1)
+        assert mcp_calls == [("HassTurnOff", {"area": "客廳"}, "owner")]
+        assert live.tool_responses[0]["call_id"] == "ha-mcp-1"
+        assert live.tool_responses[0]["result"]["ok"] is True
+    finally:
+        await bridge.close()
