@@ -113,6 +113,39 @@ def test_auth_fails_closed_when_tokens_missing_and_guards_insecure_dev_mode(tmp_
     )
     assert loopback_dev.get("/api/status").json()["caller_role"] == "owner"
 
+    # Cross-origin browser WebSocket MUST be rejected even in loopback insecure dev mode.
+    with pytest.raises(WebSocketDisconnect) as xorig_dev:
+        with loopback_dev.websocket_connect(
+            "/ws/audio",
+            headers={"Origin": "https://evil.example"},
+        ):
+            pass
+    assert xorig_dev.value.code == WS_CLOSE_UNAUTHORIZED
+
+
+def test_ws_origin_validation_blocks_cross_origin_cookie_and_allows_same_origin(
+    tmp_path: Path,
+) -> None:
+    client = _make_client(tmp_path)
+    assert client.post("/api/login", json={"token": "owner-secret"}).status_code == 200
+
+    # Cross-origin browser WS carrying owner cookie MUST be rejected.
+    with pytest.raises(WebSocketDisconnect) as xorig:
+        with client.websocket_connect(
+            "/ws/audio",
+            headers={"Origin": "https://evil.example"},
+        ):
+            pass
+    assert xorig.value.code == WS_CLOSE_UNAUTHORIZED
+
+    # Same-origin browser WS carrying owner cookie succeeds.
+    with client.websocket_connect(
+        "/ws/audio",
+        headers={"Origin": "http://testserver"},
+    ) as ws:
+        initial = ws.receive_json()
+        assert initial["caller_role"] == "owner"
+
 
 def test_ws_audio_header_auth_and_barge_in_flush(tmp_path: Path) -> None:
     client = _make_client(tmp_path)

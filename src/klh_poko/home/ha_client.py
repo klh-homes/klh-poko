@@ -1,6 +1,8 @@
 """Async Home Assistant REST client for allowlisted fast tools.
 
 All HTTP round trips are bounded by explicit timeouts and run off the audio loop.
+Entity resolution strictly requires ALL supplied constraints (area + target) and a
+UNIQUE allowlisted match so ambiguous or cross-room names never actuate the wrong device.
 """
 
 from __future__ import annotations
@@ -31,6 +33,12 @@ class _ServiceMapping:
     value_field: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class EntityResolution:
+    entity_id: str | None
+    ambiguous_candidates: tuple[str, ...] = ()
+
+
 _ACTION_MAP: dict[str, _ServiceMapping] = {
     "turn_on": _ServiceMapping(service="turn_on"),
     "turn_off": _ServiceMapping(service="turn_off"),
@@ -48,33 +56,47 @@ def resolve_matching_entity(
     domain: str,
     area: str | None = None,
     target: str | None = None,
-) -> str | None:
-    """Resolve an HA entity_id in ``domain`` matching ``target`` and/or ``area``."""
-    if target and target.startswith(f"{domain}."):
-        return target
+    config: PersonaConfig | None = None,
+    caller_role: CallerRole = "owner",
+) -> EntityResolution:
+    """Resolve a unique HA entity_id in ``domain`` matching ALL supplied constraints.
 
+    - Exact ``domain.slug`` in ``target`` resolves directly (still subject to allowlist).
+    - Otherwise, filters to allowlisted entities in ``domain`` (when ``config`` is given),
+      requires EVERY supplied constraint (``area`` and ``target``) to match, and returns
+      a match ONLY when unambiguous (exactly one candidate).
+    """
     domain_prefix = f"{domain}."
-    candidates = [s for s in states if str(s.get("entity_id", "")).startswith(domain_prefix)]
-    if not candidates:
-        return None
+    if target and target.startswith(domain_prefix):
+        return EntityResolution(entity_id=target)
 
-    needles = [n.strip().lower() for n in (target, area) if n and n.strip()]
-    if not needles:
-        return str(candidates[0]["entity_id"]) if len(candidates) == 1 else None
+    needles = [n.strip().lower() for n in (area, target) if n and n.strip()]
+    matches: list[str] = []
 
-    best_entity: str | None = None
-    best_score = 0
-    for item in candidates:
+    for item in states:
         eid = str(item.get("entity_id", ""))
+        if not eid.startswith(domain_prefix):
+            continue
+        if config is not None and not is_entity_allowed(
+            eid, config=config, caller_role=caller_role
+        ):
+            continue
+
+        if not needles:
+            matches.append(eid)
+            continue
+
         attrs = item.get("attributes") or {}
         friendly = str(attrs.get("friendly_name", "")).lower()
         haystack = f"{eid.lower()} {friendly}"
-        score = sum(1 for n in needles if n in haystack)
-        if score > best_score:
-            best_score = score
-            best_entity = eid
+        if all(needle in haystack for needle in needles):
+            matches.append(eid)
 
-    return best_entity if best_score > 0 else None
+    if len(matches) == 1:
+        return EntityResolution(entity_id=matches[0])
+    if len(matches) > 1:
+        return EntityResolution(entity_id=None, ambiguous_candidates=tuple(matches))
+    return EntityResolution(entity_id=None)
 
 
 class HomeAssistantClient:
@@ -103,8 +125,6 @@ class HomeAssistantClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    # --- Curated allowlisted home_control tool ---
-
     async def execute_home_control(
         self,
         args: dict[str, Any],
@@ -124,25 +144,39 @@ class HomeAssistantClient:
 
         try:
             if target and target.startswith(f"{domain}."):
-                entity_id: str | None = target
+                resolution = EntityResolution(entity_id=target)
             else:
                 states_resp = await self._client.get("/api/states")
                 states_resp.raise_for_status()
                 raw_states = states_resp.json()
-                entity_id = resolve_matching_entity(
+                resolution = resolve_matching_entity(
                     raw_states if isinstance(raw_states, list) else [],
                     domain=domain,
                     area=area,
                     target=target,
+                    config=config,
+                    caller_role=caller_role,
                 )
         except httpx.HTTPError as exc:
             return {"ok": False, "error": f"Home Assistant unreachable: {exc}"}
 
+        if resolution.ambiguous_candidates:
+            return {
+                "ok": False,
+                "error": (
+                    f"Ambiguous {domain} match for area={area!r} target={target!r}: "
+                    f"{list(resolution.ambiguous_candidates)}"
+                ),
+            }
+
+        entity_id = resolution.entity_id
         if entity_id is None:
             return {
                 "ok": False,
-                "error": f"Could not resolve a matching {domain} entity for area={area!r} "
-                f"target={target!r}",
+                "error": (
+                    f"No allowlisted {domain} entity matches all constraints "
+                    f"(area={area!r}, target={target!r})"
+                ),
             }
 
         if not is_entity_allowed(entity_id, config=config, caller_role=caller_role):

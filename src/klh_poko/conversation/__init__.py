@@ -1,6 +1,9 @@
-"""Conversation coordination, end-to-end bridge, independent lifetimes, and task ledger."""
+"""Conversation coordination, independent lifetimes, and background task ledger.
 
-from klh_poko.conversation.bridge import ClientAudioTransport, ConversationBridge
+Note: Import ``ConversationBridge`` directly from ``klh_poko.conversation.bridge``
+to avoid circular imports between ``conversation`` and ``home``.
+"""
+
 from klh_poko.conversation.coordinator import ConversationCoordinator, ConversationSink
 from klh_poko.conversation.ledger import (
     CallerRole,
@@ -12,8 +15,6 @@ from klh_poko.conversation.ledger import (
 
 __all__ = [
     "CallerRole",
-    "ClientAudioTransport",
-    "ConversationBridge",
     "ConversationCoordinator",
     "ConversationSink",
     "DeliveryStatus",

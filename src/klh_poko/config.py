@@ -125,6 +125,7 @@ class ServerSettings(BaseSettings):
     poko_owner_token: str = ""
     poko_satellite_token: str = ""
     poko_insecure_dev_mode: bool = False
+    poko_allowed_origins: list[str] = Field(default_factory=list)
 
     gemini_api_key: str = ""
     openai_api_key: str = ""

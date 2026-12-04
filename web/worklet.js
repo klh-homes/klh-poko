@@ -1,10 +1,11 @@
 // AudioWorkletProcessor running at 24kHz native playback rate.
 // - Downsamples captured mic input from context sampleRate -> 16kHz PCM while carrying
 //   fractional phase across process() blocks (zero dropped samples).
-// - Plays 24kHz server PCM frames at 1:1 rate (or phase-continuous resample if OS overrides).
+// - Tracks each server frame's exact ``startServerPos`` and ``serverSamples`` so
+//   ``playedSamplePos`` matches server coordinates accurately across flushes & resampling.
 // - Accepts initial streamEpoch & playedSamplePos via processorOptions so restarting mic
 //   after an interrupt never silences valid audio.
-// - Counts rendered samples accurately and emits playback_ack on progress and queue drain.
+// - Emits playback_ack on progress and queue drain, plus flush_rendered on first silent block.
 
 const TARGET_CAPTURE_RATE = 16000;
 const SERVER_PLAYBACK_RATE = 24000;
@@ -59,8 +60,8 @@ class PokoAudioProcessor extends AudioWorkletProcessor {
     this.playedSamplePos = Number(opts.playedSamplePos || 0);
     this.samplesSinceAck = 0;
     this.wasPlaying = false;
+    this.pendingFlushAckEpoch = null;
     this.playQueue = [];
-    this.playOffset = 0;
 
     this.captureResampler = new StreamingResampler(sampleRate, TARGET_CAPTURE_RATE);
     this.playbackResampler = new StreamingResampler(SERVER_PLAYBACK_RATE, sampleRate);
@@ -70,8 +71,8 @@ class PokoAudioProcessor extends AudioWorkletProcessor {
       if (msg.type === "flush") {
         this.streamEpoch = msg.streamEpoch;
         this.playQueue = [];
-        this.playOffset = 0;
         this.playbackResampler.reset();
+        this.pendingFlushAckEpoch = this.streamEpoch;
         if (this.wasPlaying) {
           this.wasPlaying = false;
           this.samplesSinceAck = 0;
@@ -88,7 +89,16 @@ class PokoAudioProcessor extends AudioWorkletProcessor {
         }
         const rendered = this.playbackResampler.process(msg.samples);
         if (rendered.length > 0) {
-          this.playQueue.push(rendered);
+          const serverSamples =
+            typeof msg.serverSamples === "number" ? msg.serverSamples : msg.samples.length;
+          const startServerPos =
+            typeof msg.samplePos === "number" ? msg.samplePos : this.playedSamplePos;
+          this.playQueue.push({
+            samples: rendered,
+            offset: 0,
+            startServerPos,
+            serverSamples,
+          });
         }
       }
     };
@@ -106,30 +116,42 @@ class PokoAudioProcessor extends AudioWorkletProcessor {
     const output = outputs[0]?.[0];
     if (output) {
       let outIdx = 0;
-      let renderedThisBlock = 0;
+      let renderedAny = false;
+      let prevPos = this.playedSamplePos;
+
       while (outIdx < output.length && this.playQueue.length > 0) {
         const chunk = this.playQueue[0];
-        const remaining = chunk.length - this.playOffset;
+        const remaining = chunk.samples.length - chunk.offset;
         const take = Math.min(remaining, output.length - outIdx);
         for (let i = 0; i < take; i++) {
-          output[outIdx + i] = chunk[this.playOffset + i];
+          output[outIdx + i] = chunk.samples[chunk.offset + i];
         }
         outIdx += take;
-        renderedThisBlock += take;
-        this.playOffset += take;
-        if (this.playOffset >= chunk.length) {
+        chunk.offset += take;
+        renderedAny = true;
+
+        const frac = chunk.samples.length > 0 ? chunk.offset / chunk.samples.length : 1;
+        const chunkPos = chunk.startServerPos + Math.round(frac * chunk.serverSamples);
+        if (chunkPos > this.playedSamplePos) {
+          this.playedSamplePos = chunkPos;
+        }
+
+        if (chunk.offset >= chunk.samples.length) {
           this.playQueue.shift();
-          this.playOffset = 0;
         }
       }
       for (; outIdx < output.length; outIdx++) {
         output[outIdx] = 0;
       }
 
-      if (renderedThisBlock > 0) {
-        const serverSamples = Math.round((renderedThisBlock * SERVER_PLAYBACK_RATE) / sampleRate);
-        this.playedSamplePos += serverSamples;
-        this.samplesSinceAck += serverSamples;
+      if (this.pendingFlushAckEpoch !== null && !renderedAny) {
+        const epoch = this.pendingFlushAckEpoch;
+        this.pendingFlushAckEpoch = null;
+        this.port.postMessage({ type: "flush_rendered", streamEpoch: epoch });
+      }
+
+      if (renderedAny) {
+        this.samplesSinceAck += Math.max(0, this.playedSamplePos - prevPos);
         this.wasPlaying = true;
 
         if (this.playQueue.length === 0) {

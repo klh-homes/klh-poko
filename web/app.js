@@ -6,6 +6,7 @@ const els = {
   connDot: document.getElementById("connDot"),
   rolePill: document.getElementById("rolePill"),
   loginBtn: document.getElementById("loginBtn"),
+  wakeBtn: document.getElementById("wakeBtn"),
   sleepBtn: document.getElementById("sleepBtn"),
   toggleMicBtn: document.getElementById("toggleMicBtn"),
   interruptBtn: document.getElementById("interruptBtn"),
@@ -33,6 +34,8 @@ let streamEpoch = 0;
 let outSeq = 0;
 let captureSamplePos = 0;
 let playedSamplePos = 0;
+let isAwake = false;
+let flushStartMs = null;
 let captureCarry = new Int16Array(0);
 
 function logLine(role, text) {
@@ -134,6 +137,7 @@ function connectWs() {
 
   ws.onopen = () => {
     els.connDot.classList.add("connected");
+    els.wakeBtn.disabled = false;
     els.sleepBtn.disabled = false;
     els.interruptBtn.disabled = false;
     logLine("system", "WebSocket connected");
@@ -142,6 +146,8 @@ function connectWs() {
 
   ws.onclose = async (ev) => {
     els.connDot.classList.remove("connected");
+    isAwake = false;
+    els.wakeBtn.disabled = true;
     els.sleepBtn.disabled = true;
     els.interruptBtn.disabled = true;
     if (ev.code === 4401) {
@@ -165,6 +171,9 @@ function connectWs() {
       const msg = JSON.parse(ev.data);
       if (msg.type === "state") {
         streamEpoch = msg.stream_epoch;
+        isAwake = Boolean(msg.awake);
+        els.wakeBtn.disabled = isAwake;
+        els.sleepBtn.disabled = !isAwake;
         els.rolePill.textContent = msg.caller_role;
         els.mEpoch.textContent = String(msg.stream_epoch);
         els.mPlayed.textContent = String(msg.played_sample_pos);
@@ -176,12 +185,14 @@ function connectWs() {
               : "awake/idle"
           : "sleeping";
       } else if (msg.type === "flush") {
-        const t0 = performance.now();
+        flushStartMs = performance.now();
         streamEpoch = msg.stream_epoch;
         if (workletNode) {
           workletNode.port.postMessage({ type: "flush", streamEpoch });
+        } else {
+          els.mFlush.textContent = "0.0";
+          flushStartMs = null;
         }
-        els.mFlush.textContent = (performance.now() - t0).toFixed(1);
         logLine("system", `Flushed audio -> epoch ${streamEpoch} (${msg.reason})`);
       } else if (msg.type === "transcript") {
         logLine(msg.role, msg.text);
@@ -203,6 +214,8 @@ function connectWs() {
       workletNode.port.postMessage({
         type: "audio",
         streamEpoch: frame.streamEpoch,
+        samplePos: frame.samplePos,
+        serverSamples: frame.pcm16.length,
         samples: floats,
       });
     }
@@ -212,6 +225,8 @@ function connectWs() {
 async function startMic() {
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     connectWs();
+  } else if (!isAwake) {
+    sendJson({ type: "wake_detected", confidence: 1.0 });
   }
   // 24kHz matches server playback natively; worklet downsamples capture -> 16kHz.
   audioCtx = new AudioContext({ sampleRate: 24000 });
@@ -232,6 +247,13 @@ async function startMic() {
     },
   });
   workletNode.port.onmessage = (ev) => {
+    if (ev.data.type === "flush_rendered") {
+      if (flushStartMs !== null) {
+        els.mFlush.textContent = (performance.now() - flushStartMs).toFixed(1);
+        flushStartMs = null;
+      }
+      return;
+    }
     if (ev.data.type === "playback_ack") {
       playedSamplePos = ev.data.playedSamplePos;
       els.mPlayed.textContent = String(playedSamplePos);
@@ -282,15 +304,18 @@ els.toggleMicBtn.onclick = () => {
 };
 
 els.interruptBtn.onclick = () => {
-  const t0 = performance.now();
+  flushStartMs = performance.now();
   streamEpoch += 1;
   if (workletNode) {
     workletNode.port.postMessage({ type: "flush", streamEpoch });
+  } else {
+    els.mFlush.textContent = "0.0";
+    flushStartMs = null;
   }
-  els.mFlush.textContent = (performance.now() - t0).toFixed(1);
   sendJson({ type: "barge_in", played_sample_pos: playedSamplePos });
 };
 
+els.wakeBtn.onclick = () => sendJson({ type: "wake_detected", confidence: 1.0 });
 els.sleepBtn.onclick = () => sendJson({ type: "sleep" });
 els.liveThinking.onchange = () =>
   sendJson({ type: "runtime_override", live_thinking_level: els.liveThinking.value });

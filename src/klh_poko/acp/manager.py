@@ -188,15 +188,23 @@ class AcpSession:
         permission_timeout_seconds: float = 5.0,
         max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
     ) -> AcpSession:
-        proc = await asyncio.create_subprocess_exec(
-            *spec.command,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(spec.cwd),
-            env=spec.env,
-            limit=max_line_bytes,
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *spec.command,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=str(spec.cwd),
+                env=spec.env,
+                limit=max_line_bytes,
+            )
+        except FileNotFoundError as exc:
+            binary = spec.command[0] if spec.command else "<empty>"
+            raise RuntimeError(
+                f"ACP CLI executable '{binary}' not found on PATH. "
+                "Install it in the deployment image or bind-mount it in compose.yaml "
+                "(or set POKO_AGY_BIN / POKO_CODEX_BIN)."
+            ) from exc
         session = cls(
             process=proc,
             permission_timeout_seconds=permission_timeout_seconds,

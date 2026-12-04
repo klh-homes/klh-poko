@@ -109,10 +109,12 @@ class ConversationBridge:
         self._live_loop_task: asyncio.Task[None] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._cancelled_task_ids: set[str] = set()
 
         self._resumption_handle: str | None = None
         self._resumable: bool = False
         self._reconnecting = False
+        self._suppress_provider_audio = False
         self._closed = False
         self._task_counter = 0
 
@@ -120,6 +122,10 @@ class ConversationBridge:
         self._out_seq = 0
         self._out_sample_pos = 0
         self._last_speech_at: float | None = None
+
+    def _brain_job_key(self, task_id: str) -> str:
+        """Globally unique ACP manager key scoped to this conversation."""
+        return f"{self.conversation_id}:{task_id}"
 
     # --- ConversationSink protocol implementation ---
 
@@ -130,9 +136,10 @@ class ConversationBridge:
 
     async def deliver_task_report(self, record: TaskRecord) -> None:
         summary = record.result_text or record.error_text or f"Task {record.task_id} finished."
-        if self._live is not None:
+        live = self._live
+        if live is not None:
             if record.provider_call_id is not None and not record.needs_fresh_context_delivery:
-                await self._live.send_tool_response(
+                await live.send_tool_response(
                     call_id=record.provider_call_id,
                     name="delegate_task",
                     result={
@@ -144,7 +151,7 @@ class ConversationBridge:
                     will_continue=False,
                 )
             else:
-                await self._live.send_text_context(
+                await live.send_text_context(
                     f"[Background task {record.task_id} ({record.description}) finished] "
                     f"{summary}\nBriefly and naturally report this result to the user.",
                     end_of_turn=True,
@@ -157,9 +164,10 @@ class ConversationBridge:
         await self.emit_task_ledger()
 
     async def cancel_brain_job(self, task_id: str) -> str | None:
+        self._cancelled_task_ids.add(task_id)
         if self._brain_manager is None:
             return None
-        return await self._brain_manager.cancel_job(task_id)
+        return await self._brain_manager.cancel_job(self._brain_job_key(task_id))
 
     async def emit_state(self, event: StateEvent) -> None:
         await self._safe_send_json(event.model_dump_json())
@@ -190,13 +198,24 @@ class ConversationBridge:
         self._watchdog_task = asyncio.create_task(self._watchdog_loop())
 
     async def wake(self) -> None:
+        # Clear any stale resumption state from a previous awake session.
+        self._resumption_handle = None
+        self._resumable = False
+        self._suppress_provider_audio = False
+        self.coordinator.set_delivery_suspended(False)
+
         if self._live is None and self._live_factory is not None:
             await self._connect_live(resumption_handle=None)
 
         await self.coordinator.wake()
 
     async def sleep(self) -> None:
+        self._resumption_handle = None
+        self._resumable = False
+        self._suppress_provider_audio = False
+        self.coordinator.set_delivery_suspended(False)
         await self.coordinator.sleep()
+        await self.emit_task_ledger()
         await self._disconnect_live()
 
     async def close(self) -> None:
@@ -240,7 +259,12 @@ class ConversationBridge:
                 await live.send_audio(frame.pcm)
 
     async def handle_barge_in(self, *, played_sample_pos: int) -> None:
+        # Suppress any trailing audio from the currently interrupted provider turn until
+        # the provider signals a turn boundary (InterruptedEvent / ModelIdleEvent / reconnect).
+        if self.coordinator.model_active or self.coordinator.playback_active:
+            self._suppress_provider_audio = True
         await self.coordinator.handle_barge_in(played_sample_pos=played_sample_pos)
+        await self.emit_task_ledger()
 
     async def handle_playback_ack(
         self,
@@ -254,6 +278,8 @@ class ConversationBridge:
             played_sample_pos=played_sample_pos,
             playback_active=playback_active,
         )
+        if not playback_active:
+            await self.emit_task_ledger()
 
     async def handle_cancel_task(self, task_id: str) -> None:
         await self.coordinator.cancel_task(task_id)
@@ -323,6 +349,8 @@ class ConversationBridge:
                 return
 
             if isinstance(ev, AudioDeltaEvent):
+                if self._suppress_provider_audio:
+                    continue
                 if not self.coordinator.model_active:
                     await self.coordinator.set_model_active(True)
                 await self._send_pcm24k(ev.pcm24k)
@@ -333,22 +361,32 @@ class ConversationBridge:
                 if ev.role == "user" and ev.final and self.coordinator.mic_active:
                     await self.coordinator.set_mic_active(False)
             elif isinstance(ev, InterruptedEvent):
-                await self.coordinator.handle_barge_in(reason=ev.reason)
+                was_suppressed = self._suppress_provider_audio
+                self._suppress_provider_audio = False
+                if not was_suppressed:
+                    await self.coordinator.handle_barge_in(reason=ev.reason)
+                    await self.emit_task_ledger()
             elif isinstance(ev, ModelIdleEvent):
-                await self._flush_pcm24k_remainder()
-                await self.coordinator.set_model_active(
-                    False,
-                    final_sample_pos=self._out_sample_pos,
-                )
+                if self._suppress_provider_audio:
+                    # End of the interrupted provider turn; discard suppressed remainder.
+                    self._suppress_provider_audio = False
+                    self._out_agg.reset()
+                    await self.coordinator.set_model_active(False)
+                else:
+                    await self._flush_pcm24k_remainder()
+                    await self.coordinator.set_model_active(
+                        False,
+                        final_sample_pos=self._out_sample_pos,
+                    )
+                await self.emit_task_ledger()
             elif isinstance(ev, ToolCallEvent):
-                self._spawn_bg(self._handle_tool_call(ev))
+                self._spawn_bg(self._handle_tool_call(ev, origin_adapter=adapter))
             elif isinstance(ev, ToolCallCancellationEvent):
                 await self.coordinator.handle_provider_tool_cancellation(ev.call_ids)
                 await self.emit_task_ledger()
             elif isinstance(ev, SessionResumptionEvent):
                 self._resumable = ev.resumable
-                if ev.handle is not None:
-                    self._resumption_handle = ev.handle
+                self._resumption_handle = ev.handle if ev.resumable else None
             elif isinstance(ev, GoAwayEvent):
                 needs_reconnect = True
                 break
@@ -363,6 +401,14 @@ class ConversationBridge:
         if self._reconnecting or self._live_factory is None:
             return
         self._reconnecting = True
+        # Suspend idle report delivery while disconnected and settle the lost turn/playback
+        # so completed ACP jobs wait for the replacement adapter instead of stranding.
+        self.coordinator.set_delivery_suspended(True)
+        self._suppress_provider_audio = False
+        self._out_agg.reset()
+        await self.coordinator.reset_for_live_disconnect()
+        await self.emit_task_ledger()
+
         try:
             old_adapter = self._live
             self._live = None
@@ -409,32 +455,81 @@ class ConversationBridge:
                     final=True,
                 ).model_dump_json()
             )
-            # Reconcile detached call IDs and deliver any already-finished tasks once idle.
+            # Re-enable delivery now that the replacement adapter is live, then reconcile
+            # detached call IDs and drain any reports that finished during reconnect.
+            self.coordinator.set_delivery_suspended(False)
             await self.coordinator.on_live_reconnected(surviving_call_ids=surviving_call_ids)
             await self.emit_task_ledger()
         finally:
             self._reconnecting = False
+            if self._live is not None:
+                self.coordinator.set_delivery_suspended(False)
 
-    # --- Tool Execution (off the audio loop) ---
+    # --- Tool Execution (off the audio loop, scoped to originating Live session) ---
 
-    async def _handle_tool_call(self, ev: ToolCallEvent) -> None:
+    async def _send_scoped_tool_response(
+        self,
+        *,
+        origin_adapter: LiveVoiceAdapter,
+        call_id: str,
+        name: str,
+        result: dict[str, Any],
+        scheduling: Literal["WHEN_IDLE", "INTERRUPT", "SILENT"] = "INTERRUPT",
+        will_continue: bool | None = None,
+        fresh_context_fallback: str | None = None,
+    ) -> bool:
+        """Send a tool response only to its originating adapter.
+
+        If the Live session rotated before the tool finished, never forward a stale
+        ``call_id`` to the replacement adapter; optionally inject a fresh-context note
+        without re-running side-effecting home actions.
+        """
+        if self._live is origin_adapter:
+            try:
+                await origin_adapter.send_tool_response(
+                    call_id=call_id,
+                    name=name,
+                    result=result,
+                    scheduling=scheduling,
+                    will_continue=will_continue,
+                )
+                return True
+            except Exception:
+                return False
+
+        if fresh_context_fallback and self._live is not None and self.coordinator.awake:
+            with contextlib.suppress(Exception):
+                await self._live.send_text_context(fresh_context_fallback, end_of_turn=True)
+        return False
+
+    async def _handle_tool_call(
+        self,
+        ev: ToolCallEvent,
+        *,
+        origin_adapter: LiveVoiceAdapter,
+    ) -> None:
         if ev.name == "home_control":
             result = await self._home_executor.execute_home_control(
                 ev.args,
                 config=self._persona.config,
                 caller_role=self.coordinator.caller_role,
             )
-            if self._live is not None:
-                await self._live.send_tool_response(
-                    call_id=ev.call_id,
-                    name=ev.name,
-                    result=result,
-                    scheduling="INTERRUPT",
-                )
+            fallback = (
+                f"[Completed home_control before reconnect; do not repeat] "
+                f"{result}. Briefly confirm to the user."
+            )
+            await self._send_scoped_tool_response(
+                origin_adapter=origin_adapter,
+                call_id=ev.call_id,
+                name=ev.name,
+                result=result,
+                scheduling="INTERRUPT",
+                fresh_context_fallback=fallback,
+            )
             return
 
         if ev.name == "delegate_task":
-            await self._handle_delegate_task(ev)
+            await self._handle_delegate_task(ev, origin_adapter=origin_adapter)
             return
 
         if ev.name == "cancel_task":
@@ -450,13 +545,13 @@ class ConversationBridge:
                     "task_id": resolved_id,
                     "side_effect_note": rec.side_effect_note if rec else None,
                 }
-            if self._live is not None:
-                await self._live.send_tool_response(
-                    call_id=ev.call_id,
-                    name=ev.name,
-                    result=resp,
-                    scheduling="INTERRUPT",
-                )
+            await self._send_scoped_tool_response(
+                origin_adapter=origin_adapter,
+                call_id=ev.call_id,
+                name=ev.name,
+                result=resp,
+                scheduling="INTERRUPT",
+            )
             return
 
         if ev.name == "check_task_status":
@@ -464,45 +559,50 @@ class ConversationBridge:
             tasks = self._ledger.list_for_conversation(self.conversation_id)
             if requested:
                 tasks = [t for t in tasks if t.task_id == str(requested)]
-            if self._live is not None:
-                await self._live.send_tool_response(
-                    call_id=ev.call_id,
-                    name=ev.name,
-                    result={"tasks": [t.to_dict() for t in tasks]},
-                    scheduling="INTERRUPT",
-                )
-            return
-
-        if self._live is not None:
-            await self._live.send_tool_response(
+            await self._send_scoped_tool_response(
+                origin_adapter=origin_adapter,
                 call_id=ev.call_id,
                 name=ev.name,
-                result={"ok": False, "error": f"Unknown tool: {ev.name}"},
+                result={"tasks": [t.to_dict() for t in tasks]},
                 scheduling="INTERRUPT",
             )
+            return
 
-    async def _handle_delegate_task(self, ev: ToolCallEvent) -> None:
+        await self._send_scoped_tool_response(
+            origin_adapter=origin_adapter,
+            call_id=ev.call_id,
+            name=ev.name,
+            result={"ok": False, "error": f"Unknown tool: {ev.name}"},
+            scheduling="INTERRUPT",
+        )
+
+    async def _handle_delegate_task(
+        self,
+        ev: ToolCallEvent,
+        *,
+        origin_adapter: LiveVoiceAdapter,
+    ) -> None:
         if not self.coordinator.can_delegate_task():
-            if self._live is not None:
-                await self._live.send_tool_response(
-                    call_id=ev.call_id,
-                    name=ev.name,
-                    result={
-                        "ok": False,
-                        "error": f"Delegation denied for role '{self.coordinator.caller_role}'",
-                    },
-                    scheduling="INTERRUPT",
-                )
+            await self._send_scoped_tool_response(
+                origin_adapter=origin_adapter,
+                call_id=ev.call_id,
+                name=ev.name,
+                result={
+                    "ok": False,
+                    "error": f"Delegation denied for role '{self.coordinator.caller_role}'",
+                },
+                scheduling="INTERRUPT",
+            )
             return
 
         if self._brain_manager is None:
-            if self._live is not None:
-                await self._live.send_tool_response(
-                    call_id=ev.call_id,
-                    name=ev.name,
-                    result={"ok": False, "error": "Slow brain ACP manager is not configured"},
-                    scheduling="INTERRUPT",
-                )
+            await self._send_scoped_tool_response(
+                origin_adapter=origin_adapter,
+                call_id=ev.call_id,
+                name=ev.name,
+                result={"ok": False, "error": "Slow brain ACP manager is not configured"},
+                scheduling="INTERRUPT",
+            )
             return
 
         running_count = sum(
@@ -511,13 +611,13 @@ class ConversationBridge:
             if t.exec_status == "running"
         )
         if running_count >= self._persona.config.brain.max_concurrent_jobs:
-            if self._live is not None:
-                await self._live.send_tool_response(
-                    call_id=ev.call_id,
-                    name=ev.name,
-                    result={"ok": False, "error": "Too many background tasks currently running"},
-                    scheduling="INTERRUPT",
-                )
+            await self._send_scoped_tool_response(
+                origin_adapter=origin_adapter,
+                call_id=ev.call_id,
+                name=ev.name,
+                result={"ok": False, "error": "Too many background tasks currently running"},
+                scheduling="INTERRUPT",
+            )
             return
 
         self._task_counter += 1
@@ -527,6 +627,9 @@ class ConversationBridge:
         adapter = self._brain_adapter
         model = self._brain_model
 
+        # Register in ledger AND start the cancellable worker BEFORE publishing the ledger
+        # or awaiting interim acknowledgement, so an early cancel cannot race worker launch
+        # and an ack transport error cannot orphan a running ledger entry.
         self.coordinator.register_task(
             task_id=task_id,
             description=prompt_text,
@@ -535,18 +638,6 @@ class ConversationBridge:
             model=model,
             effort=effort,
         )
-        await self.emit_task_ledger()
-
-        # Acknowledge immediately (non-blocking) so Live keeps conversing while ACP runs.
-        if self._live is not None:
-            await self._live.send_tool_response(
-                call_id=ev.call_id,
-                name=ev.name,
-                result={"status": "accepted", "task_id": task_id},
-                scheduling="SILENT",
-                will_continue=True,
-            )
-
         self._spawn_bg(
             self._run_acp_job(
                 task_id=task_id,
@@ -556,6 +647,21 @@ class ConversationBridge:
                 effort=effort,
             )
         )
+        await self.emit_task_ledger()
+
+        # Acknowledge immediately (non-blocking) so Live keeps conversing while ACP runs.
+        acked = await self._send_scoped_tool_response(
+            origin_adapter=origin_adapter,
+            call_id=ev.call_id,
+            name=ev.name,
+            result={"status": "accepted", "task_id": task_id},
+            scheduling="SILENT",
+            will_continue=True,
+        )
+        if not acked:
+            rec = self._ledger.get(self.conversation_id, task_id)
+            if rec is not None and rec.exec_status == "running":
+                rec.needs_fresh_context_delivery = True
 
     async def _run_acp_job(
         self,
@@ -567,15 +673,18 @@ class ConversationBridge:
         effort: str,
     ) -> None:
         assert self._brain_manager is not None
+        if task_id in self._cancelled_task_ids:
+            await self.emit_task_ledger()
+            return
         try:
             res = await self._brain_manager.run_job(
-                job_id=task_id,
+                job_id=self._brain_job_key(task_id),
                 adapter=adapter,
                 prompt=prompt,
                 model=model,
                 effort=effort,
             )
-            if res.stop_reason == "cancelled":
+            if res.stop_reason == "cancelled" or task_id in self._cancelled_task_ids:
                 await self.emit_task_ledger()
                 return
             await self.coordinator.on_task_completed(task_id, res.text or "(completed)")
@@ -583,6 +692,9 @@ class ConversationBridge:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if task_id in self._cancelled_task_ids:
+                await self.emit_task_ledger()
+                return
             await self.coordinator.on_task_failed(task_id, f"ACP job failed: {exc}")
             await self.emit_task_ledger()
 
@@ -616,7 +728,6 @@ class ConversationBridge:
         rem = self._out_agg.flush_remainder()
         if not rem:
             return
-        # Pad trailing partial frame to exact 20ms (OUTPUT_FRAME_BYTES) for clean playout.
         if len(rem) < OUTPUT_FRAME_BYTES:
             rem = rem + (b"\x00" * (OUTPUT_FRAME_BYTES - len(rem)))
         frame = AudioFrame(
@@ -642,6 +753,9 @@ class ConversationBridge:
                 ):
                     await self.coordinator.set_mic_active(False)
                 if await self.coordinator.check_idle_timeout():
+                    self._resumption_handle = None
+                    self._resumable = False
+                    await self.emit_task_ledger()
                     await self._disconnect_live()
         except asyncio.CancelledError:
             raise

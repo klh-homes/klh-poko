@@ -65,6 +65,39 @@ def truncate_ws_close_reason(reason: str, max_bytes: int = WS_MAX_CLOSE_REASON_B
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
+def is_ws_origin_allowed(
+    ws: WebSocket,
+    *,
+    allowed_origins: list[str] | None = None,
+) -> bool:
+    """Validate browser ``Origin`` header against console origin (or explicit allowlist).
+
+    Native non-browser satellite clients omit ``Origin`` and authenticate via Bearer token.
+    """
+    origin = ws.headers.get("origin")
+    if origin is None:
+        return True
+
+    normalized = origin.strip().rstrip("/").lower()
+    if allowed_origins:
+        if normalized in {o.strip().rstrip("/").lower() for o in allowed_origins}:
+            return True
+
+    fwd_proto = ws.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+    if fwd_proto in ("http", "https"):
+        scheme = fwd_proto
+    else:
+        scheme = "https" if ws.url.scheme == "wss" else "http"
+
+    host = (
+        ws.headers.get("x-forwarded-host", "").split(",", 1)[0].strip()
+        or ws.headers.get("host", "").strip()
+        or ws.url.netloc
+    ).lower()
+    expected = f"{scheme}://{host}"
+    return normalized == expected
+
+
 def resolve_web_dir(configured: Path | None = None) -> Path | None:
     """Locate static Web Console assets in editable dev checkouts and installed wheels."""
     candidates: list[Path] = []
@@ -252,6 +285,10 @@ def create_app(
 
     @app.websocket("/ws/audio")
     async def ws_audio(ws: WebSocket) -> None:
+        if not is_ws_origin_allowed(ws, allowed_origins=cfg.poko_allowed_origins):
+            await ws.close(code=WS_CLOSE_UNAUTHORIZED, reason="Cross-origin WebSocket rejected")
+            return
+
         role = resolve_role(
             session_cookie=ws.cookies.get(SESSION_COOKIE_NAME),
             auth_header=ws.headers.get("authorization"),

@@ -5,10 +5,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_LINK_MODE=copy \
     POKO_PERSONA_DIR=/persona \
     POKO_STATE_DIR=/state \
-    PATH="/app/.venv/bin:$PATH"
+    PATH="/app/.venv/bin:/usr/local/bin:$PATH"
 
 COPY --from=ghcr.io/astral-sh/uv:0.13 /uv /usr/local/bin/uv
 
+# Optional build arg to install Node-based ACP CLIs (e.g. codex-acp) or supply agy
+# via a deployment layer / host bind mount (see compose.yaml and README.md).
 WORKDIR /app
 
 COPY pyproject.toml uv.lock README.md LICENSE ./

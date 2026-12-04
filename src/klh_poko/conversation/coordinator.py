@@ -55,11 +55,37 @@ class ConversationCoordinator:
         self.stream_epoch: int = 0
         self.played_sample_pos: int = 0
         self.last_activity_at: float = self._clock()
+        self.delivery_suspended: bool = False
         self._speaking_task_id: str | None = None
 
     @property
     def is_idle(self) -> bool:
         return not self.mic_active and not self.model_active and not self.playback_active
+
+    def set_delivery_suspended(self, suspended: bool) -> None:
+        self.delivery_suspended = suspended
+
+    async def reset_for_live_disconnect(self) -> None:
+        """Clear lost provider turn/playback state when the Live socket drops mid-turn.
+
+        If a report was actively speaking when the provider dropped, settle it back to
+        ``pending`` (if 0 samples played) or ``partially_played`` so reconnect reconciliation
+        never strands subsequent reports.
+        """
+        now = self._clock()
+        if self._speaking_task_id is not None:
+            speaking = self.ledger.get(self.conversation_id, self._speaking_task_id)
+            if speaking is not None and speaking.delivery_status == "speaking":
+                start = speaking.report_start_sample or 0
+                played = max(0, self.played_sample_pos - start)
+                speaking.played_samples = played
+                speaking.delivery_status = "partially_played" if played > 0 else "pending"
+                speaking.updated_at = now
+            self._speaking_task_id = None
+
+        self.model_active = False
+        self.playback_active = False
+        await self.sink.emit_state(self.snapshot_state())
 
     def can_delegate_task(self) -> bool:
         if self.caller_role == "owner":
@@ -319,8 +345,13 @@ class ConversationCoordinator:
         return reconciled
 
     async def try_deliver_idle_reports(self) -> TaskRecord | None:
-        """Deliver one completed report when awake and mic, model, and playback are all idle."""
-        if not self.awake or not self.is_idle or self._speaking_task_id is not None:
+        """Deliver one completed report when awake, connected, and fully idle."""
+        if (
+            not self.awake
+            or self.delivery_suspended
+            or not self.is_idle
+            or self._speaking_task_id is not None
+        ):
             return None
         pending = self.ledger.pending_deliveries(self.conversation_id)
         if not pending:

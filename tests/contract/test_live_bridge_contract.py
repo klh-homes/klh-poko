@@ -288,9 +288,238 @@ async def test_phase1_milestone_second_command_reconnect_and_idle_delivery(tmp_p
         assert rec.delivery_status == "spoken"
         assert rec.played_samples > 0
 
+        # Console MUST receive an updated task_ledger showing delivery_status == "spoken".
+        ledger_events = [m for m in transport.texts if m.get("type") == "task_ledger"]
+        assert ledger_events
+        assert ledger_events[-1]["tasks"][0]["delivery_status"] == "spoken"
+
         # 7. Sleep closes the active Live session cleanly.
         await bridge.sleep()
         assert live2.closed is True
+    finally:
+        await bridge.close()
+
+
+async def test_bridge_multi_tab_job_isolation_and_reconnect_during_handshake_or_generation(
+    tmp_path: Path,
+) -> None:
+    """Covers P1 #1 (two bridges sharing AcpBrainManager) and P1 #2 (reconnect stranding)."""
+    persona = load_persona(REPO_PERSONA, env={})
+    ledger = TaskLedger()
+    brain = AcpBrainManager(
+        launchers={"agy": _FakeAcpLauncher("agy", "thought_level")},
+        workspace_dir=tmp_path,
+        mcp_servers={},
+    )
+
+    live_a = ScriptedFakeLiveAdapter(1)
+    live_b = ScriptedFakeLiveAdapter(2)
+    bridge_a = ConversationBridge(
+        conversation_id="conv-a",
+        caller_role="owner",
+        persona=persona,
+        ledger=ledger,
+        transport=_RecordingTransport(),
+        live_factory=lambda: live_a,
+        brain_manager=brain,
+        idle_check_interval_seconds=60.0,
+    )
+    bridge_b = ConversationBridge(
+        conversation_id="conv-b",
+        caller_role="owner",
+        persona=persona,
+        ledger=ledger,
+        transport=_RecordingTransport(),
+        live_factory=lambda: live_b,
+        brain_manager=brain,
+        idle_check_interval_seconds=60.0,
+    )
+    await bridge_a.start()
+    await bridge_b.start()
+    try:
+        await bridge_a.wake()
+        await bridge_b.wake()
+        live_a.push(
+            ToolCallEvent(call_id="ca-1", name="delegate_task", args={"task": "MODE:SLOW a"})
+        )
+        live_b.push(
+            ToolCallEvent(call_id="cb-1", name="delegate_task", args={"task": "MODE:SLOW b"})
+        )
+        await _wait_for(
+            lambda: "conv-a:t-1" in brain.active_job_ids and "conv-b:t-1" in brain.active_job_ids
+        )
+
+        # Cancelling conv-a's t-1 MUST NOT disturb conv-b's t-1.
+        await bridge_a.handle_cancel_task("t-1")
+        await _wait_for(
+            lambda: (
+                (rec := ledger.get("conv-b", "t-1")) is not None and rec.exec_status == "completed"
+            )
+        )
+        rec_a = ledger.get("conv-a", "t-1")
+        rec_b = ledger.get("conv-b", "t-1")
+        assert rec_a is not None and rec_a.exec_status == "cancelled"
+        assert rec_b is not None and rec_b.exec_status == "completed"
+    finally:
+        await bridge_a.close()
+        await bridge_b.close()
+
+    # P1 #2: Job completes while replacement handshake is paused AND old model was generating.
+    connect_started = asyncio.Event()
+    release_connect = asyncio.Event()
+    reconn_adapters: list[ScriptedFakeLiveAdapter] = []
+
+    class _SlowHandshakeLive(ScriptedFakeLiveAdapter):
+        async def connect(self, config: LiveSessionConfig) -> None:
+            if self.instance_id == 2:
+                connect_started.set()
+                await release_connect.wait()
+            await super().connect(config)
+
+    def make_reconn_live() -> LiveVoiceAdapter:
+        inst = _SlowHandshakeLive(len(reconn_adapters) + 1)
+        reconn_adapters.append(inst)
+        return inst
+
+    reconn_bridge = ConversationBridge(
+        conversation_id="conv-reconn",
+        caller_role="owner",
+        persona=persona,
+        ledger=ledger,
+        transport=_RecordingTransport(),
+        live_factory=make_reconn_live,
+        brain_manager=brain,
+        idle_check_interval_seconds=60.0,
+    )
+    await reconn_bridge.start()
+    try:
+        await reconn_bridge.wake()
+        old_live = reconn_adapters[0]
+        # Start generating on old_live AND start a background job.
+        old_live.push(AudioDeltaEvent(pcm24k=b"\x01\x02" * (OUTPUT_FRAME_BYTES // 2)))
+        old_live.push(
+            ToolCallEvent(call_id="c-rec", name="delegate_task", args={"task": "MODE:SLOW report"})
+        )
+        await _wait_for(
+            lambda: (
+                reconn_bridge.coordinator.model_active and "conv-reconn:t-1" in brain.active_job_ids
+            )
+        )
+
+        # Disconnect mid-generation -> replacement connect pauses at handshake.
+        old_live.push(GoAwayEvent(time_left_seconds=1.0))
+        await asyncio.wait_for(connect_started.wait(), timeout=2.0)
+
+        # ACP job finishes while replacement adapter is still connecting!
+        await _wait_for(
+            lambda: (
+                (rec := ledger.get("conv-reconn", "t-1")) is not None
+                and rec.exec_status == "completed"
+            )
+        )
+        # Delivery MUST be suspended until replacement finishes connecting.
+        rec = ledger.get("conv-reconn", "t-1")
+        assert rec is not None and rec.delivery_status == "pending"
+
+        # Release handshake -> replacement adapter receives the completed report!
+        release_connect.set()
+        await _wait_for(
+            lambda: len(reconn_adapters) == 2 and len(reconn_adapters[1].text_contexts) == 1
+        )
+        assert "working...done" in reconn_adapters[1].text_contexts[0]
+    finally:
+        await reconn_bridge.close()
+
+
+async def test_bridge_barge_in_suppresses_stale_turn_audio_and_scopes_handles_and_tools(
+    tmp_path: Path,
+) -> None:
+    """Covers P1 #4 (interrupted tail suppression), P1 #5 (cancel during ack), and P2 #1."""
+    persona = load_persona(REPO_PERSONA, env={})
+    ledger = TaskLedger()
+    transport = _RecordingTransport()
+    brain = AcpBrainManager(
+        launchers={"agy": _FakeAcpLauncher("agy", "thought_level")},
+        workspace_dir=tmp_path,
+        mcp_servers={},
+    )
+    adapters: list[ScriptedFakeLiveAdapter] = []
+
+    def make_live() -> LiveVoiceAdapter:
+        inst = ScriptedFakeLiveAdapter(len(adapters) + 1)
+        adapters.append(inst)
+        return inst
+
+    ha_started = asyncio.Event()
+    release_ha = asyncio.Event()
+
+    class _SlowHomeExecutor:
+        async def execute_home_control(
+            self,
+            args: dict[str, Any],
+            *,
+            config: PersonaConfig,
+            caller_role: CallerRole,
+        ) -> dict[str, Any]:
+            ha_started.set()
+            await release_ha.wait()
+            return {"ok": True, "entity_id": "light.living_room", "service": "light.turn_off"}
+
+    bridge = ConversationBridge(
+        conversation_id="conv-guard",
+        caller_role="owner",
+        persona=persona,
+        ledger=ledger,
+        transport=transport,
+        live_factory=make_live,
+        brain_manager=brain,
+        home_executor=_SlowHomeExecutor(),
+        idle_check_interval_seconds=60.0,
+    )
+    await bridge.start()
+    try:
+        await bridge.wake()
+        live1 = adapters[0]
+
+        # P1 #4: Client barge-in suppresses trailing audio from the SAME provider turn.
+        live1.push(AudioDeltaEvent(pcm24k=b"\x01\x02" * (OUTPUT_FRAME_BYTES // 2)))
+        await _wait_for(lambda: len(transport.binaries) == 1)
+        await bridge.handle_barge_in(played_sample_pos=240)
+
+        # Late audio from the uninterrupted old turn MUST be dropped (not stamped epoch 1!).
+        live1.push(AudioDeltaEvent(pcm24k=b"\x05\x06" * (OUTPUT_FRAME_BYTES // 2)))
+        live1.push(ModelIdleEvent())
+        await _wait_for(lambda: not bridge._suppress_provider_audio)
+        assert len(transport.binaries) == 1
+
+        # Audio from the NEXT provider turn plays cleanly on epoch 1.
+        live1.push(AudioDeltaEvent(pcm24k=b"\x07\x08" * (OUTPUT_FRAME_BYTES // 2)))
+        await _wait_for(lambda: len(transport.binaries) == 2)
+        assert decode_audio_frame(transport.binaries[-1]).stream_epoch == 1
+
+        # P2 #1: Delayed HA call completing after reconnect MUST NOT send stale call_id to live2.
+        live1.push(SessionResumptionEvent(handle="old-handle-1", resumable=True))
+        live1.push(
+            ToolCallEvent(
+                call_id="ha-old-call",
+                name="home_control",
+                args={"domain": "light", "action": "turn_off", "area": "客廳"},
+            )
+        )
+        await asyncio.wait_for(ha_started.wait(), timeout=2.0)
+
+        # Sleep and fresh wake -> MUST NOT reuse "old-handle-1"!
+        await bridge.sleep()
+        await bridge.wake()
+        live2 = adapters[1]
+        assert live2.config is not None
+        assert live2.config.resumption_handle is None
+
+        # Now release slow HA -> live2 must NOT receive tool_response for ha-old-call.
+        release_ha.set()
+        await _wait_for(lambda: len(live2.text_contexts) == 1)
+        assert live2.tool_responses == []
+        assert "light.living_room" in live2.text_contexts[0]
     finally:
         await bridge.close()
 
@@ -327,7 +556,7 @@ async def test_bridge_explicit_cancel_and_guest_delegation_guard(tmp_path: Path)
                 args={"task": "MODE:SLOW never mind this"},
             )
         )
-        await _wait_for(lambda: "t-1" in brain.active_job_ids)
+        await _wait_for(lambda: "c-cancel:t-1" in brain.active_job_ids)
 
         live.push(ToolCallEvent(call_id="call-c", name="cancel_task", args={"task_id": "latest"}))
         await _wait_for(lambda: any(r["call_id"] == "call-c" for r in live.tool_responses))
@@ -337,6 +566,65 @@ async def test_bridge_explicit_cancel_and_guest_delegation_guard(tmp_path: Path)
         assert rec.delivery_status == "suppressed"
     finally:
         await bridge.close()
+
+    # P1 #5: Cancel while interim acknowledgement is paused MUST NOT leave a running worker.
+    ack_started = asyncio.Event()
+    release_ack = asyncio.Event()
+
+    class _SlowAckLive(ScriptedFakeLiveAdapter):
+        async def send_tool_response(
+            self,
+            *,
+            call_id: str,
+            name: str,
+            result: dict[str, Any],
+            scheduling: SchedulingMode = "WHEN_IDLE",
+            will_continue: bool | None = None,
+        ) -> None:
+            if name == "delegate_task" and will_continue is True:
+                ack_started.set()
+                await release_ack.wait()
+            await super().send_tool_response(
+                call_id=call_id,
+                name=name,
+                result=result,
+                scheduling=scheduling,
+                will_continue=will_continue,
+            )
+
+    slow_ack_live = _SlowAckLive(9)
+    ack_bridge = ConversationBridge(
+        conversation_id="c-ack-race",
+        caller_role="owner",
+        persona=persona,
+        ledger=ledger,
+        transport=_RecordingTransport(),
+        live_factory=lambda: slow_ack_live,
+        brain_manager=brain,
+        idle_check_interval_seconds=60.0,
+    )
+    await ack_bridge.start()
+    try:
+        await ack_bridge.wake()
+        slow_ack_live.push(
+            ToolCallEvent(
+                call_id="call-ack-race",
+                name="delegate_task",
+                args={"task": "MODE:SLOW cancelled during ack"},
+            )
+        )
+        await asyncio.wait_for(ack_started.wait(), timeout=2.0)
+
+        # Cancel while interim ack is still paused -> worker MUST abort and stay cancelled!
+        await ack_bridge.handle_cancel_task("t-1")
+        release_ack.set()
+        await _wait_for(lambda: "c-ack-race:t-1" not in brain.active_job_ids)
+        rec = ledger.get("c-ack-race", "t-1")
+        assert rec is not None
+        assert rec.exec_status == "cancelled"
+        assert rec.delivery_status == "suppressed"
+    finally:
+        await ack_bridge.close()
 
     # Guest is denied delegation with zero ACP processes spawned.
     guest_live = ScriptedFakeLiveAdapter(2)
