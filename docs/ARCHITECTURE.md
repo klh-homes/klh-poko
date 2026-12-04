@@ -45,7 +45,7 @@ JSON text frames carry control signals: `hello`, `wake_detected`, `barge_in`, `p
 
 - `persona/` is mounted **read-only** in Docker.
 - At startup, Poko builds a clean runtime workspace view with root `AGENTS.md`, `.agents/skills/`, and explicit `SOUL.md` instructions.
-- `agy` and `codex-acp` each receive their own **writable persistent `HOME` volume** so OAuth credentials survive container replacement without mutating `persona/`.
+- `agy` and `codex-acp` each receive their own **isolated writable `HOME` subdirectory** under the single persistent `POKO_STATE_DIR` volume (`/state/agy-home`, `/state/codex-home`, `/state/workspace`) so OAuth credentials survive container replacement without mutating `persona/` or splitting into multiple Docker volumes.
 - `AcpSession` discovers `configOptions` from `session/new`, sets `model` first, re-reads choices, then sets effort (`thought_level` / `reasoning_effort` / `effort`) and verifies the effective value.
 - Unattended `session/request_permission` calls from background ACP jobs use a bounded auto-deny policy so jobs never hang silently.
 

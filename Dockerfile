@@ -1,18 +1,21 @@
-FROM python:3.12-slim
+FROM python:3.14-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    UV_SYSTEM_PYTHON=1
+    UV_LINK_MODE=copy \
+    POKO_PERSONA_DIR=/persona \
+    POKO_STATE_DIR=/state \
+    PATH="/app/.venv/bin:$PATH"
 
-COPY --from=ghcr.io/astral-sh/uv:0.6.14 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13 /uv /usr/local/bin/uv
 
 WORKDIR /app
 
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src
 COPY web ./web
 
-RUN uv pip install --no-cache .
+RUN uv sync --frozen --no-dev --no-editable
 
 EXPOSE 8765
 

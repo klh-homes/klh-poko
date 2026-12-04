@@ -8,10 +8,10 @@ version = "0.1.0"
 description = "Poko — low-latency full-duplex Live Voice Agent (Gemini 4 Live / OpenAI Live + ACP slow brain)"
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.12"
+requires-python = ">=3.14,<3.15"
 dependencies = [
     "fastapi>=0.115.0",
-    "google-genai>=1.0.0",
+    "google-genai>=3.2.0",
     "httpx>=0.28.0",
     "pydantic>=2.10.0",
     "pydantic-settings>=2.7.0",
@@ -44,13 +44,13 @@ markers = [
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py314"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "ASYNC", "RUF"]
 ignore = ["RUF001", "RUF002", "RUF003"]
 
 [tool.pyright]
-pythonVersion = "3.12"
+pythonVersion = "3.14"
 include = ["src", "tests"]
 typeCheckingMode = "standard"

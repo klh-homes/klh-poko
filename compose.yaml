@@ -8,18 +8,9 @@ services:
     ports:
       - "8765:8765"
     volumes:
-      # Persona is mounted read-only; secrets come from env / CLI home volumes
+      # Persona is mounted read-only; runtime state & isolated CLI homes share /state
       - ./persona:/persona:ro
-      - poko_agy_home:/state/agy-home
-      - poko_codex_home:/state/codex-home
-      - poko_workspace:/state/workspace
-    environment:
-      POKO_PERSONA_DIR: /persona
-      POKO_AGY_HOME: /state/agy-home
-      POKO_CODEX_HOME: /state/codex-home
-      POKO_WORKSPACE_RUNTIME_DIR: /state/workspace
+      - poko_state:/state
 
 volumes:
-  poko_agy_home:
-  poko_codex_home:
-  poko_workspace:
+  poko_state:

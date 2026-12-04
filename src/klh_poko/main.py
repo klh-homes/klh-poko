@@ -95,7 +95,7 @@ def create_app(
 ) -> FastAPI:
     cfg = settings or ServerSettings()
     loaded_persona = persona or load_persona(cfg.poko_persona_dir)
-    workspace_dir = build_workspace_view(loaded_persona, cfg.poko_workspace_runtime_dir)
+    workspace_dir = build_workspace_view(loaded_persona, cfg.resolved_workspace_dir)
 
     app = FastAPI(title="klh-poko", version=__version__)
     owner_sessions: set[str] = set()

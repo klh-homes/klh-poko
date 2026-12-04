@@ -4,8 +4,22 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from klh_poko.config import build_workspace_view, load_persona
+from klh_poko.config import ServerSettings, build_workspace_view, load_persona
 from klh_poko.home.tools import build_live_tool_declarations, is_entity_allowed
+
+
+def test_server_settings_derive_subpaths_from_state_dir(tmp_path: Path) -> None:
+    cfg = ServerSettings(poko_state_dir=tmp_path / "state")
+    assert cfg.resolved_workspace_dir == tmp_path / "state" / "workspace"
+    assert cfg.resolved_agy_home == tmp_path / "state" / "agy-home"
+    assert cfg.resolved_codex_home == tmp_path / "state" / "codex-home"
+
+    override = ServerSettings(
+        poko_state_dir=tmp_path / "state",
+        poko_agy_home=tmp_path / "custom-agy",
+    )
+    assert override.resolved_agy_home == tmp_path / "custom-agy"
+    assert override.resolved_codex_home == tmp_path / "state" / "codex-home"
 
 
 def test_load_repo_persona_and_build_workspace_view(tmp_path: Path) -> None:

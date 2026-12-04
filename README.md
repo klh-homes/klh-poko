@@ -15,7 +15,7 @@ It pairs a fast speech-to-speech Live Voice layer with an asynchronous, non-bloc
   - Dynamically discovers ACP `configOptions` after `session/new` (sets `model`, re-reads choices, sets `thought_level` / `reasoning_effort`, verifies effective value).
 - **Persona & Workspace (`persona/`)**:
   - Read-only mounted `persona.yaml`, `SOUL.md`, `AGENTS.md`, `mcp.json`, and `skills/`.
-  - Each ACP CLI gets its own writable persistent `HOME` volume for login state.
+  - Single persistent state volume (`POKO_STATE_DIR`, `/state` in Docker) housing isolated writable CLI homes (`agy-home/`, `codex-home/`) and the materialized `workspace/` view.
 - **Audio & Web Console**:
   - Unified `/ws/audio` LAN WebSocket carrying 20ms PCM frames (`16kHz` in / `24kHz` out) with `stream_epoch`, `seq`, `sample_pos`, and playback ACK.
   - Embedded static Web Debug Console (`/`) using browser `AudioWorklet` + WebRTC AEC, protected by `POKO_OWNER_TOKEN`.

@@ -119,7 +119,8 @@ class ServerSettings(BaseSettings):
     poko_host: str = "0.0.0.0"
     poko_port: int = 8765
     poko_persona_dir: Path = Path("./persona")
-    poko_workspace_runtime_dir: Path = Path("./state/workspace")
+    poko_state_dir: Path = Path("./state")
+    poko_workspace_runtime_dir: Path | None = None
 
     poko_owner_token: str = ""
     poko_satellite_token: str = ""
@@ -128,12 +129,24 @@ class ServerSettings(BaseSettings):
     openai_api_key: str = ""
 
     poko_agy_bin: str = "agy"
-    poko_agy_home: Path = Path("./state/agy-home")
+    poko_agy_home: Path | None = None
     poko_codex_bin: str = "codex-acp"
-    poko_codex_home: Path = Path("./state/codex-home")
+    poko_codex_home: Path | None = None
 
     ha_url: str = ""
     ha_token: str = ""
+
+    @property
+    def resolved_workspace_dir(self) -> Path:
+        return self.poko_workspace_runtime_dir or (self.poko_state_dir / "workspace")
+
+    @property
+    def resolved_agy_home(self) -> Path:
+        return self.poko_agy_home or (self.poko_state_dir / "agy-home")
+
+    @property
+    def resolved_codex_home(self) -> Path:
+        return self.poko_codex_home or (self.poko_state_dir / "codex-home")
 
 
 def _interpolate_env(value: Any, env: dict[str, str]) -> Any:
