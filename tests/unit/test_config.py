@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from klh_poko.config import ServerSettings, build_workspace_view, load_persona
 from klh_poko.home.tools import build_live_tool_declarations, is_entity_allowed
 
@@ -51,11 +53,24 @@ def test_load_repo_persona_and_build_workspace_view(tmp_path: Path) -> None:
     assert persona.config.brain.default_adapter == "agy"
     assert persona.config.brain.default_model == "gemini-4-hydrogen"
     assert persona.mcp_servers["ha-mcp"].url == "http://ha-mcp.local:8080/mcp"
-    # ha-mcp is enabled when HA_MCP_URL is configured, and skipped automatically when unset.
+    assert persona.mcp_servers["ha-mcp"].headers == {"Authorization": "Bearer test-tok"}
+    # ha-mcp is enabled when HA_MCP_URL is configured, and omits Authorization when token unset.
     assert set(persona.enabled_mcp_servers()) == {"ha-mcp"}
+
+    persona_no_tok = load_persona(
+        repo_persona,
+        env={"HA_MCP_URL": "http://ha-mcp.local:8080/mcp"},
+    )
+    assert persona_no_tok.mcp_servers["ha-mcp"].headers == {}
 
     persona_no_env = load_persona(repo_persona, env={})
     assert persona_no_env.enabled_mcp_servers() == {}
+
+    # ServerSettings values flow into persona env interpolation even when os.environ differs.
+    settings_with_mcp = ServerSettings(ha_mcp_url="http://from-dotenv:9583/mcp")
+    persona_from_settings = load_persona(repo_persona, env=settings_with_mcp.build_persona_env())
+    assert persona_from_settings.mcp_servers["ha-mcp"].url == "http://from-dotenv:9583/mcp"
+    assert set(persona_from_settings.enabled_mcp_servers()) == {"ha-mcp"}
 
     workspace = build_workspace_view(persona, tmp_path / "ws")
     agents_file = workspace / "AGENTS.md"
@@ -64,6 +79,25 @@ def test_load_repo_persona_and_build_workspace_view(tmp_path: Path) -> None:
     assert "Poko" in combined
     assert "Slow Brain" in combined
     assert (workspace / ".agents" / "skills").is_dir()
+
+
+def test_dotenv_only_ha_mcp_settings_flow_into_persona(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_persona = Path(__file__).resolve().parents[2] / "persona"
+    monkeypatch.delenv("HA_MCP_URL", raising=False)
+    monkeypatch.delenv("HA_MCP_TOKEN", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    (tmp_path / ".env").write_text(
+        "HA_MCP_URL=http://dotenv-only:9583/mcp\nHA_MCP_TOKEN=dotenv-secret\n",
+        encoding="utf-8",
+    )
+    settings = ServerSettings()
+    persona = load_persona(repo_persona, env=settings.build_persona_env())
+    assert set(persona.enabled_mcp_servers()) == {"ha-mcp"}
+    assert persona.mcp_servers["ha-mcp"].url == "http://dotenv-only:9583/mcp"
+    assert persona.mcp_servers["ha-mcp"].headers == {"Authorization": "Bearer dotenv-secret"}
 
 
 def test_allowlisted_home_tools_and_role_boundary() -> None:

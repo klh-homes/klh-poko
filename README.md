@@ -20,7 +20,7 @@ It pairs a fast speech-to-speech Live Voice layer with an asynchronous, non-bloc
   - Unified `/ws/audio` LAN WebSocket carrying 20ms PCM frames (`16kHz` in / `24kHz` out) with `stream_epoch`, `seq`, `sample_pos`, and playback ACK.
   - Embedded static Web Debug Console (`/`) using browser `AudioWorklet` + WebRTC AEC, protected by `POKO_OWNER_TOKEN`.
 - **Smart Home**:
-  - Curated allowlisted fast HA tools (`home_control`) on the Live surface; full `ha-mcp` behind ACP.
+  - Fast Live voice commands use Home Assistant's native Assist MCP (`/api/mcp/assist`, `home.mode: assist_mcp`) with Owner/Guest role guardrails (legacy REST `home_control` remains available via `home.mode: rest`); full community `ha-mcp` runs behind the ACP slow brain.
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design and rollout phases.
 
