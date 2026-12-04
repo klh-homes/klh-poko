@@ -90,10 +90,11 @@ def build_live_tool_declarations(
                 ToolDeclaration(
                     name="delegate_task",
                     description=(
-                        "Dispatch a complex, multi-step, MCP, or personal task asynchronously "
-                        "to Poko's slow brain (ACP). Use this once for each new request explicitly "
-                        "addressed to the slow brain (慢腦), even for simple tasks. Confirm "
-                        "dispatch after receiving a task_id. Use check_task_status for progress."
+                        "Delegate to 小蝸 (ACP) for household memory, explicit 小蝸/慢腦 requests "
+                        "or an owner's HA goal beyond Assist or left incomplete. Include the goal, "
+                        "attempted tool arguments and results. Verify uncertain effects before "
+                        "acting. Respect refusals and caller permissions. Confirm on accepted. "
+                        "For progress or results call check_task_status."
                     ),
                     parameters={
                         "type": "object",
@@ -121,7 +122,7 @@ def build_live_tool_declarations(
                 ),
                 ToolDeclaration(
                     name="cancel_task",
-                    description="Explicitly cancel a running background slow-brain task.",
+                    description="Explicitly cancel a running 小蝸 task.",
                     parameters={
                         "type": "object",
                         "properties": {

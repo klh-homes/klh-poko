@@ -11,7 +11,13 @@
     "hindsight": {
       "transport": "http",
       "url": "${HINDSIGHT_MCP_URL}",
-      "enabled": false
+      "enabled": true,
+      "headers": {
+        "Authorization": "Bearer ${HINDSIGHT_MCP_TOKEN}"
+      },
+      "required_headers": [
+        "Authorization"
+      ]
     }
   }
 }

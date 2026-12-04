@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
 
+from klh_poko.acp.agy import AgyAcpLauncher
+from klh_poko.acp.codex import CodexAcpLauncher
 from klh_poko.config import ServerSettings, build_workspace_view, load_persona
 from klh_poko.home.tools import build_live_tool_declarations, is_entity_allowed
 
@@ -77,7 +80,7 @@ def test_load_repo_persona_and_build_workspace_view(tmp_path: Path) -> None:
     assert agents_file.exists()
     combined = agents_file.read_text(encoding="utf-8")
     assert "Poko" in combined
-    assert "Slow Brain" in combined
+    assert "小蝸" in combined
     assert (workspace / ".agents" / "skills").is_dir()
 
 
@@ -117,3 +120,45 @@ def test_allowlisted_home_tools_and_role_boundary() -> None:
 
     guest_tools = {t.name for t in build_live_tool_declarations(allow_delegation=False)}
     assert guest_tools == {"home_control"}
+
+
+def test_family_memory_and_mounted_ha_skill_share_the_acp_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "persona"
+    shutil.copytree(Path(__file__).resolve().parents[2] / "persona", source)
+    mounted = source / "skills/home-assistant-best-practices"
+    (mounted / "references").mkdir(parents=True)
+    (mounted / "SKILL.md").write_text("Mounted HA skill")
+    (mounted / "references/automation.md").write_text("Mounted reference")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("HINDSIGHT_MCP_URL", raising=False)
+    monkeypatch.delenv("HINDSIGHT_MCP_TOKEN", raising=False)
+    endpoint = "http://memory.test/mcp/shared-poko"
+    token = "fixture-only"
+    (tmp_path / ".env").write_text(
+        f"HINDSIGHT_MCP_URL={endpoint}\nHINDSIGHT_MCP_TOKEN={token}\nHA_MCP_URL=http://ha.test/mcp\n"
+    )
+    persona = load_persona(source, env=ServerSettings().build_persona_env())
+    workspace = build_workspace_view(persona, tmp_path / "workspace")
+    assert set(persona.enabled_mcp_servers()) == {"hindsight", "ha-mcp"}
+    for launcher in [
+        CodexAcpLauncher(home_dir=tmp_path / "c"),
+        AgyAcpLauncher(home_dir=tmp_path / "a"),
+    ]:
+        servers = launcher.translate_mcp_servers(persona.enabled_mcp_servers())
+        memory = next(server for server in servers if server["name"] == "hindsight")
+        assert memory == {
+            "name": "hindsight",
+            "type": "http",
+            "url": endpoint,
+            "headers": [{"name": "Authorization", "value": f"Bearer {token}"}],
+        }
+    skills = workspace / ".agents/skills"
+    assert (skills / "poko-family-memory/SKILL.md").is_file()
+    assert (skills / mounted.name / "references/automation.md").read_text() == "Mounted reference"
+    assert all(token not in p.read_text() for p in workspace.rglob("*") if p.is_file())
+    assert (
+        "hindsight"
+        not in load_persona(source, env={"HINDSIGHT_MCP_TOKEN": token}).enabled_mcp_servers()
+    )

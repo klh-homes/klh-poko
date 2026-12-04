@@ -204,6 +204,8 @@ class AcpSession:
                 cwd=str(spec.cwd),
                 env=spec.env,
                 limit=max_line_bytes,
+                # CLI protocol traces may contain MCP Authorization headers.
+                umask=0o077,
             )
         except FileNotFoundError as exc:
             binary = spec.command[0] if spec.command else "<empty>"
@@ -668,6 +670,8 @@ class AcpBrainManager:
                 if job_id in self._pre_cancelled_jobs:
                     return AcpSessionResult(text="", stop_reason="cancelled")
                 self._active_sessions[job_id] = session
+                if (self._workspace_dir / "AGENTS.md").is_file():
+                    prompt = f"Follow workspace AGENTS.md and its applicable skills.\n\n{prompt}"
                 await session.initialize_and_open(
                     cwd=self._workspace_dir,
                     mcp_servers=launcher.translate_mcp_servers(self._mcp_servers),

@@ -28,7 +28,6 @@ class FakeSink:
         self.delivered: list[str] = []
         self.cancelled_jobs: list[str] = []
         self.states: list[StateEvent] = []
-        self.reminders: list[list[str]] = []
         self.side_effect_notes: dict[str, str] = {}
 
     async def emit_task_result(self, record: TaskRecord) -> None:
@@ -46,9 +45,6 @@ class FakeSink:
 
     async def emit_state(self, event: StateEvent) -> None:
         self.states.append(event)
-
-    async def emit_wake_reminder(self, tasks: list[TaskRecord]) -> None:
-        self.reminders.append([t.task_id for t in tasks])
 
 
 async def test_idle_delivery_waits_for_speech_and_playback_completion() -> None:
@@ -68,14 +64,17 @@ async def test_idle_delivery_waits_for_speech_and_playback_completion() -> None:
     await coord.on_task_completed("t1", "All backups healthy.")
     assert sink.delivered == []
 
-    # User finishes speaking -> idle now -> delivers report immediately.
+    # Wait for the reply to the user before delivering the report.
     await coord.set_mic_active(False)
+    assert sink.delivered == []
+    await coord.set_model_active(False, final_sample_pos=0)
     assert sink.delivered == ["t1"]
     rec = coord.ledger.get("c1", "t1")
     assert rec is not None
     assert rec.delivery_status == "speaking"
 
     # Playback completes -> marks task spoken with exact played samples.
+    coord.note_output_transcript("小蜗任务 T 一回报，备份都正常。")
     await coord.set_model_active(False, final_sample_pos=48_000)
     await coord.handle_playback_ack(
         stream_epoch=coord.stream_epoch,
@@ -103,6 +102,8 @@ async def test_ordinary_barge_in_flushes_playback_and_preserves_running_job() ->
     assert sink.delivered == ["t-speak"]
 
     # User interrupts mid-report after 12,000 samples.
+    sink.output_sample_pos = 15_000
+    coord.note_output_transcript("小蝸任務 speak 回報，")
     new_epoch = await coord.handle_barge_in(played_sample_pos=12_000)
     assert new_epoch == 1
     assert len(sink.flushes) == 1
@@ -147,7 +148,7 @@ async def test_explicit_and_provider_cancellations_suppress_late_reports() -> No
     assert sink.cancelled_jobs == ["t1", "t2"]
 
 
-async def test_reconnect_reconciliation_and_sleep_wake_reminder() -> None:
+async def test_reconnect_reconciliation_and_sleep_wake_delivery() -> None:
     clock = FakeClock()
     sink = FakeSink()
     coord = ConversationCoordinator(
@@ -177,10 +178,11 @@ async def test_reconnect_reconciliation_and_sleep_wake_reminder() -> None:
     rec = coord.ledger.get("c1", "t1")
     assert rec is not None and rec.delivery_status == "retained_in_console"
 
-    # Next wake surfaces a short reminder.
+    # Next wake delivers the actual retained report.
     retained = await coord.wake()
     assert [r.task_id for r in retained] == ["t1"]
-    assert sink.reminders == [["t1"]]
+    assert sink.delivered == ["t1"]
+    assert rec.result_text == "Found 2 errors"
 
 
 async def test_guest_role_cannot_delegate_when_disabled() -> None:
@@ -265,12 +267,18 @@ async def test_reconnect_detaches_old_call_id_and_sleep_clears_speaking_task() -
     await coord.sleep()
     assert rec1.delivery_status == "retained_in_console"
 
-    # Wake and complete a new task t2 -> MUST deliver immediately when idle!
+    # The retained result owns playback first, then the next result can speak.
     await coord.wake()
     coord.register_task(task_id="t2", description="Job 2", provider_call_id="call-2")
-    await coord.set_model_active(False)
     await coord.on_task_completed("t2", "Report 2")
-    assert sink.delivered == ["t1", "t2"]
+    assert sink.delivered == ["t1", "t1"]
+    coord.note_output_transcript("小蝸任務 t1 回報一切正常")
+    sink.output_sample_pos = 480
+    await coord.set_model_active(False, final_sample_pos=480)
+    await coord.handle_playback_ack(
+        stream_epoch=coord.stream_epoch, played_sample_pos=480, playback_active=False
+    )
+    assert sink.delivered == ["t1", "t1", "t2"]
 
 
 async def test_temporary_playback_underrun_does_not_mark_report_spoken() -> None:
@@ -290,6 +298,8 @@ async def test_temporary_playback_underrun_does_not_mark_report_spoken() -> None
     assert rec is not None and rec.delivery_status == "speaking"
     assert coord.model_active is False
     await coord.set_model_active(True)
+
+    coord.note_output_transcript("Task t one report: all clear.")
 
     # First 20ms frame (480 samples) drains while model is still generating -> NOT spoken yet!
     await coord.handle_playback_ack(
@@ -352,11 +362,34 @@ async def test_new_user_utterance_ends_attribution_of_unanswered_report() -> Non
     await coord.on_task_failed("t1", "Query timed out")
     await coord.set_mic_active(True)
     await coord.set_mic_active(False)
+    assert record.delivery_status == "pending"
     await coord.set_model_active(True)
+    coord.note_output_transcript("現在下午三點。")
+    sink.output_sample_pos = 480
     await coord.set_model_active(False, final_sample_pos=480)
     await coord.handle_playback_ack(stream_epoch=0, played_sample_pos=480, playback_active=False)
-    assert record.delivery_status == "retained_in_console"
+    assert record.delivery_status == "speaking"
+    assert record.played_samples == 0
+    assert record.report_start_sample == 480
     assert sink.results == ["t1"]
+    assert sink.delivered == ["t1", "t1"]
+
+    # An unrelated provider acknowledgement is audio too, but cannot close the report.
+    await coord.set_model_active(True)
+    coord.note_output_transcript("小蝸任務 t11 回報，已完成。")
+    sink.output_sample_pos = 960
+    await coord.set_model_active(False, final_sample_pos=960)
+    await coord.handle_playback_ack(stream_epoch=0, played_sample_pos=960, playback_active=False)
+    assert record.delivery_status == "speaking"
+    assert record.played_samples == 0
+    assert record.report_start_sample == 960
+    coord.note_output_transcript("小蝸")
+    coord.note_output_transcript("任務 t1 回報，查詢逾時。")
+    sink.output_sample_pos = 1440
+    await coord.set_model_active(False, final_sample_pos=1440)
+    await coord.handle_playback_ack(stream_epoch=0, played_sample_pos=1440, playback_active=False)
+    assert record.delivery_status == "spoken"
+    assert record.played_samples == 480
 
 
 async def test_disconnect_flushes_epoch_and_delivery_error_reverts_to_pending() -> None:
@@ -402,3 +435,31 @@ async def test_disconnect_flushes_epoch_and_delivery_error_reverts_to_pending() 
     await coord.try_deliver_idle_reports()
     assert sink.delivered == ["t1"]
     assert rec.delivery_status == "speaking"
+
+
+@pytest.mark.parametrize("pcm_queued", [False, True])
+async def test_pre_playback_barge_in_keeps_result_pending_and_drops_old_acks(
+    pcm_queued: bool,
+) -> None:
+    sink = FakeSink()
+    clock = FakeClock()
+    coord = ConversationCoordinator(
+        conversation_id="c1", caller_role="owner", sink=sink, clock=clock
+    )
+    await coord.wake()
+    report = coord.register_task(task_id="t-1", description="Check the lights")
+    await coord.on_task_completed("t-1", "廚房燈亮著。")
+    if pcm_queued:
+        coord.note_output_transcript("小蝸任務一回報，廚房燈亮著。")
+        await coord.set_model_active(True)
+        sink.output_sample_pos = 480
+    await coord.handle_barge_in(played_sample_pos=0)
+    assert report.delivery_status == "pending"
+    await coord.handle_playback_ack(stream_epoch=0, played_sample_pos=480, playback_active=False)
+    assert report.played_samples == 0
+    assert sink.delivered == ["t-1"]
+    # No follow-on provider reply: bounded wait still opens a fresh reporting turn.
+    clock.advance(16)
+    assert await coord.check_report_timeout()
+    assert sink.delivered == ["t-1", "t-1"]
+    assert report.report_start_sample == sink.output_sample_pos

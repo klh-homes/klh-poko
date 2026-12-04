@@ -74,6 +74,7 @@ class McpServerEntry(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     env: dict[str, str] = Field(default_factory=dict)
     enabled: bool = True
+    required_headers: list[str] = Field(default_factory=list)
 
 
 class PersonaConfig(BaseModel):
@@ -105,7 +106,7 @@ class LoadedPersona(BaseModel):
     def build_brain_preamble(self) -> str:
         """Full persona & operating guidance injected for slow-brain ACP jobs."""
         parts = [
-            self.soul_md.strip(),
+            f"# Foreground Live assistant context\n\n{self.soul_md.strip()}",
             self.agents_md.strip(),
         ]
         return "\n\n".join(p for p in parts if p)
@@ -115,6 +116,7 @@ class LoadedPersona(BaseModel):
             name: entry
             for name, entry in self.mcp_servers.items()
             if entry.enabled
+            and all(entry.headers.get(key) for key in entry.required_headers)
             and (
                 (entry.transport == "http" and bool(entry.url and entry.url.strip()))
                 or (entry.transport == "stdio" and bool(entry.command and entry.command.strip()))
@@ -155,6 +157,7 @@ class ServerSettings(BaseSettings):
     ha_mcp_url: str = ""
     ha_mcp_token: str = ""
     hindsight_mcp_url: str = ""
+    hindsight_mcp_token: str = Field(default="", repr=False)
 
     def build_persona_env(self) -> dict[str, str]:
         """Build persona interpolation env using ``ServerSettings`` as the single source."""
@@ -165,6 +168,7 @@ class ServerSettings(BaseSettings):
             ("HA_MCP_URL", self.ha_mcp_url),
             ("HA_MCP_TOKEN", self.ha_mcp_token),
             ("HINDSIGHT_MCP_URL", self.hindsight_mcp_url),
+            ("HINDSIGHT_MCP_TOKEN", self.hindsight_mcp_token),
         ):
             if value:
                 merged[key] = value
