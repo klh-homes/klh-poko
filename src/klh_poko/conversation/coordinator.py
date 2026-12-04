@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 from klh_poko.audio.protocol import FlushCommand, StateEvent
-from klh_poko.conversation.ledger import CallerRole, TaskLedger, TaskRecord
+from klh_poko.conversation.ledger import CallerRole, TaskLedger, TaskRecord, report_intros_for
 
 
 class ConversationSink(Protocol):
@@ -186,11 +186,16 @@ class ConversationCoordinator:
     def _is_report_turn(self, record: TaskRecord, *, require_result: bool = False) -> bool:
         # PCM carries no call ID. Confirm the task-specific spoken introduction from
         # the output transcription, which can precede or follow its PCM chunks.
-        chinese, english = record.report_intros
-        for intro in (chinese, english, english.translate(_SPOKEN_DIGITS)):
-            prefix = _spoken_words(intro)
-            if self._report_transcript.startswith(prefix):
-                return not require_result or len(self._report_transcript) > len(prefix)
+        # Live may say "t dash 1" even when prompted with just the number.
+        for intro in (
+            *record.report_intros,
+            *report_intros_for(record.task_id),
+            *report_intros_for(record.task_id.replace("-", " dash ")),
+        ):
+            words = _spoken_words(intro)
+            for prefix in (words, words.translate(_SPOKEN_DIGITS)):
+                if self._report_transcript.startswith(prefix):
+                    return not require_result or len(self._report_transcript) > len(prefix)
         return False
 
     def _interrupt_report(self) -> None:
