@@ -204,6 +204,8 @@ class FlushCommand(BaseModel):
 
 class StateEvent(BaseModel):
     type: Literal["state"] = "state"
+    brain_model: str | None = None
+    live_thinking_level: str | None = None
     brain_adapter: Literal["agy", "codex"] | None = None
     brain_effort: str | None = None
     conversation_id: str

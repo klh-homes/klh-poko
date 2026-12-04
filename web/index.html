@@ -37,8 +37,8 @@
           </select>
         </div>
         <div class="field">
-          <label for="liveThinking">Live Thinking (next conversation)</label>
-          <select id="liveThinking">
+          <label for="liveThinking">Gemini Live Thinking (next connection)</label>
+          <select id="liveThinking" disabled>
             <option value="MINIMAL">MINIMAL (native WHEN_IDLE)</option>
             <option value="LOW">LOW</option>
             <option value="MEDIUM">MEDIUM</option>
@@ -47,19 +47,18 @@
         </div>
         <div class="field">
           <label for="brainAdapter">Slow Brain ACP (next job)</label>
-          <select id="brainAdapter">
-            <option value="agy">agy acp (gemini-4-hydrogen)</option>
-            <option value="codex">codex-acp (gpt-6.2-astra)</option>
+          <select id="brainAdapter" disabled>
+            <option value="agy">agy acp</option>
+            <option value="codex">codex-acp</option>
           </select>
         </div>
         <div class="field">
+          <label for="brainModel">Slow Brain Model (next job)</label>
+          <select id="brainModel" disabled></select>
+        </div>
+        <div class="field">
           <label for="brainEffort">Brain Effort (next job)</label>
-          <select id="brainEffort">
-            <option value="low">low</option>
-            <option value="medium">medium</option>
-            <option value="high" selected>high</option>
-            <option value="xhigh">xhigh</option>
-          </select>
+          <select id="brainEffort" disabled></select>
         </div>
         <div class="field">
           <label for="simRole">Caller Role</label>
