@@ -22,12 +22,17 @@ class FakeClock:
 
 class FakeSink:
     def __init__(self) -> None:
+        self.output_sample_pos = 0
+        self.results: list[str] = []
         self.flushes: list[FlushCommand] = []
         self.delivered: list[str] = []
         self.cancelled_jobs: list[str] = []
         self.states: list[StateEvent] = []
         self.reminders: list[list[str]] = []
         self.side_effect_notes: dict[str, str] = {}
+
+    async def emit_task_result(self, record: TaskRecord) -> None:
+        self.results.append(record.task_id)
 
     async def send_flush(self, cmd: FlushCommand) -> None:
         self.flushes.append(cmd)
@@ -71,7 +76,7 @@ async def test_idle_delivery_waits_for_speech_and_playback_completion() -> None:
     assert rec.delivery_status == "speaking"
 
     # Playback completes -> marks task spoken with exact played samples.
-    await coord.set_model_active(False)
+    await coord.set_model_active(False, final_sample_pos=48_000)
     await coord.handle_playback_ack(
         stream_epoch=coord.stream_epoch,
         played_sample_pos=48_000,
@@ -283,7 +288,8 @@ async def test_temporary_playback_underrun_does_not_mark_report_spoken() -> None
 
     rec = coord.ledger.get("c1", "t1")
     assert rec is not None and rec.delivery_status == "speaking"
-    assert coord.model_active is True
+    assert coord.model_active is False
+    await coord.set_model_active(True)
 
     # First 20ms frame (480 samples) drains while model is still generating -> NOT spoken yet!
     await coord.handle_playback_ack(
@@ -307,46 +313,50 @@ async def test_temporary_playback_underrun_does_not_mark_report_spoken() -> None
     assert rec.played_samples == 4800
 
 
-async def test_silent_model_idle_with_zero_samples_does_not_mark_report_spoken() -> None:
-    """P2 #8: An unheard report with zero played samples MUST NOT be marked spoken."""
+@pytest.mark.parametrize("empty_turn", [True, False], ids=["silent-idle", "no-provider-reply"])
+async def test_unheard_report_retries_once_and_never_credits_other_playback(empty_turn: bool):
     clock = FakeClock()
     sink = FakeSink()
     coord = ConversationCoordinator(
-        conversation_id="c1",
-        caller_role="owner",
-        sink=sink,
-        clock=clock,
+        conversation_id="c1", caller_role="owner", sink=sink, clock=clock
     )
     await coord.wake()
-    coord.register_task(task_id="t1", description="Check status", provider_call_id="call-1")
+    sink.output_sample_pos = 960  # Last frame of an earlier turn is still in transit.
+    record = coord.register_task(task_id="t1", description="Check status")
     await coord.on_task_completed("t1", "All green")
 
-    rec = coord.ledger.get("c1", "t1")
-    assert rec is not None and rec.delivery_status == "speaking"
+    await coord.handle_playback_ack(stream_epoch=0, played_sample_pos=960, playback_active=False)
+    assert record.delivery_status == "speaking"
+    for _attempt in range(2):
+        if empty_turn:
+            await coord.set_model_active(False, final_sample_pos=960)
+        else:
+            clock.advance(16)
+            assert await coord.check_report_timeout()
 
-    # Model goes idle with final_sample_pos == report_start_sample (0 audio emitted).
-    await coord.set_model_active(False, final_sample_pos=0)
-    assert rec.delivery_status == "speaking"
-    assert rec.played_samples == 0
-
-    # Even a playback_ack at 0 samples must not settle an unheard report as spoken.
-    await coord.handle_playback_ack(
-        stream_epoch=coord.stream_epoch,
-        played_sample_pos=0,
-        playback_active=False,
-    )
-    assert rec.delivery_status == "speaking"
-
-    # Once real audio plays and drains, it settles cleanly as spoken.
+    assert sink.delivered == ["t1", "t1"]
+    assert sink.results == ["t1"]
+    assert record.delivery_status == "retained_in_console"
     await coord.set_model_active(True)
-    await coord.set_model_active(False, final_sample_pos=960)
-    await coord.handle_playback_ack(
-        stream_epoch=coord.stream_epoch,
-        played_sample_pos=960,
-        playback_active=False,
-    )
-    assert rec.delivery_status == "spoken"
-    assert rec.played_samples == 960
+    await coord.set_model_active(False, final_sample_pos=2400)
+    await coord.handle_playback_ack(stream_epoch=0, played_sample_pos=2400, playback_active=False)
+    assert record.delivery_status == "retained_in_console"
+    assert record.played_samples == 0
+
+
+async def test_new_user_utterance_ends_attribution_of_unanswered_report() -> None:
+    sink = FakeSink()
+    coord = ConversationCoordinator(conversation_id="c1", caller_role="owner", sink=sink)
+    await coord.wake()
+    record = coord.register_task(task_id="t1", description="Check status")
+    await coord.on_task_failed("t1", "Query timed out")
+    await coord.set_mic_active(True)
+    await coord.set_mic_active(False)
+    await coord.set_model_active(True)
+    await coord.set_model_active(False, final_sample_pos=480)
+    await coord.handle_playback_ack(stream_epoch=0, played_sample_pos=480, playback_active=False)
+    assert record.delivery_status == "retained_in_console"
+    assert sink.results == ["t1"]
 
 
 async def test_disconnect_flushes_epoch_and_delivery_error_reverts_to_pending() -> None:

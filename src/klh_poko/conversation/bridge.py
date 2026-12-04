@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from typing import Any, Literal, Protocol
 
-from klh_poko.acp.manager import AcpBrainManager
+from klh_poko.acp.manager import AcpBrainManager, FollowUpSessions
 from klh_poko.audio.protocol import (
     FRAME_KIND_SERVER_PCM24K,
     OUTPUT_FRAME_BYTES,
@@ -16,6 +16,7 @@ from klh_poko.audio.protocol import (
     FlushCommand,
     PcmAggregator,
     RuntimeOverrideMessage,
+    SearchGroundingEvent,
     StateEvent,
     TaskLedgerEvent,
     TranscriptEvent,
@@ -83,6 +84,7 @@ class ConversationBridge:
         self._transport = transport
         self._live_factory = live_factory
         self._brain_manager = brain_manager
+        self._follow_ups = FollowUpSessions(clock)
         self._home_executor: HomeControlExecutor = home_executor or UnconfiguredHomeExecutor()
         self._home_assist_mcp_executor: HomeAssistMcpExecutor | None = home_assist_mcp_executor
         self._active_assist_mcp_tools: set[str] = set()
@@ -140,6 +142,20 @@ class ConversationBridge:
 
     # --- ConversationSink protocol implementation ---
 
+    @property
+    def output_sample_pos(self) -> int:
+        return self._out_sample_pos
+
+    async def emit_task_result(self, record: TaskRecord) -> None:
+        status = "完成" if record.exec_status == "completed" else "失敗"
+        summary = record.result_text or record.error_text or ""
+        await self._safe_send_json(
+            TranscriptEvent(
+                role="system", text=f"慢腦任務 {record.task_id} {status}。{summary}", final=True
+            ).model_dump_json()
+        )
+        await self.emit_task_ledger()
+
     async def send_flush(self, cmd: FlushCommand) -> None:
         self._out_agg.reset()
         self._out_seq = 0
@@ -147,6 +163,7 @@ class ConversationBridge:
 
     async def deliver_task_report(self, record: TaskRecord) -> None:
         summary = record.result_text or record.error_text or f"Task {record.task_id} finished."
+        instruction = "Proactively tell the user the outcome in one short spoken update now."
         live = self._live
         if live is not None:
             if record.provider_call_id is not None and not record.needs_fresh_context_delivery:
@@ -161,6 +178,7 @@ class ConversationBridge:
                         "status": record.exec_status,
                         "task_id": record.task_id,
                         "result": summary,
+                        "instruction": instruction,
                     },
                     scheduling="WHEN_IDLE",
                     will_continue=False,
@@ -168,13 +186,10 @@ class ConversationBridge:
             else:
                 await live.send_text_context(
                     f"[Background task {record.task_id} ({record.description}) finished] "
-                    f"{summary}\nBriefly and naturally report this result to the user.",
+                    f"{summary}\n{instruction}",
                     end_of_turn=True,
                 )
         else:
-            await self._safe_send_json(
-                TranscriptEvent(role="assistant", text=summary, final=True).model_dump_json()
-            )
             await self.coordinator.settle_console_only_report(record.task_id)
         await self.emit_task_ledger()
 
@@ -246,7 +261,12 @@ class ConversationBridge:
         if reconciled:
             await self.emit_task_ledger()
 
+    async def _reset_follow_ups(self) -> None:
+        old, self._follow_ups = self._follow_ups, FollowUpSessions(self._clock)
+        await old.close()
+
     async def sleep(self) -> None:
+        await self._reset_follow_ups()
         self._resumption_handle = None
         self._resumable = False
         self._pending_live_refresh = False
@@ -264,6 +284,7 @@ class ConversationBridge:
 
     async def close(self) -> None:
         self._closed = True
+        await self._follow_ups.close()
         self._pending_live_refresh = False
         self._pending_context_notes.clear()
         self._cancelled_call_ids.clear()
@@ -334,6 +355,7 @@ class ConversationBridge:
         await self.emit_task_ledger()
 
     async def apply_runtime_override(self, override: RuntimeOverrideMessage) -> None:
+        previous_brain = self._brain_adapter, self._brain_model, self._brain_effort
         if override.live_thinking_level is not None:
             self._live_thinking_level = override.live_thinking_level
         if override.brain_adapter is not None:
@@ -345,6 +367,8 @@ class ConversationBridge:
             self._brain_model = override.brain_model
         if override.brain_effort is not None:
             self._brain_effort = override.brain_effort
+        if previous_brain != (self._brain_adapter, self._brain_model, self._brain_effort):
+            await self._reset_follow_ups()
         if any(
             value is not None
             for value in (
@@ -358,6 +382,8 @@ class ConversationBridge:
         if override.simulated_role is not None and self._authenticated_role == "owner":
             previous_role = self.coordinator.caller_role
             self.coordinator.caller_role = override.simulated_role
+            if previous_role != override.simulated_role:
+                await self._reset_follow_ups()
             await self.emit_state(self.coordinator.snapshot_state())
             if (
                 override.simulated_role != previous_role
@@ -386,6 +412,7 @@ class ConversationBridge:
         return LiveSessionConfig(
             model=self._persona.config.live.model,
             voice=self._persona.config.live.voice,
+            input_language=self._persona.config.language,
             system_instruction=self._persona.build_live_system_instruction(),
             thinking_level=self._live_thinking_level,
             tools=build_live_tool_declarations(
@@ -461,6 +488,8 @@ class ConversationBridge:
                 if not self.coordinator.model_active:
                     await self.coordinator.set_model_active(True)
                 await self._send_pcm24k(ev.pcm24k)
+            elif isinstance(ev, SearchGroundingEvent):
+                await self._safe_send_json(ev.model_dump_json())
             elif isinstance(ev, TranscriptDeltaEvent):
                 await self._safe_send_json(
                     TranscriptEvent(role=ev.role, text=ev.text, final=ev.final).model_dump_json()
@@ -819,11 +848,19 @@ class ConversationBridge:
                 model=model,
                 effort=effort,
                 ack_done=ack_done,
+                parent_task_id=ev.args.get("continue_task_id"),
+                follow_ups=self._follow_ups,
             )
         )
         await self.emit_task_ledger()
 
-        # Acknowledge immediately (non-blocking) so Live keeps conversing while ACP runs.
+        await self._safe_send_json(
+            TranscriptEvent(
+                role="system", text=f"已交給慢腦（{task_id}）：{prompt_text}", final=True
+            ).model_dump_json()
+        )
+
+        # Acknowledge acceptance while the independent worker continues.
         # Fast jobs wait on ack_done before delivering their terminal response so accepted
         # (will_continue=True) always precedes completed (will_continue=False).
         try:
@@ -832,7 +869,7 @@ class ConversationBridge:
                 call_id=ev.call_id,
                 name=ev.name,
                 result={"status": "accepted", "task_id": task_id},
-                scheduling="SILENT",
+                scheduling="WHEN_IDLE",
                 will_continue=True,
             )
             if not acked:
@@ -851,6 +888,8 @@ class ConversationBridge:
         model: str,
         effort: str,
         ack_done: asyncio.Event,
+        parent_task_id: str | None,
+        follow_ups: FollowUpSessions,
     ) -> None:
         assert self._brain_manager is not None
         if task_id in self._cancelled_task_ids:
@@ -859,6 +898,8 @@ class ConversationBridge:
         try:
             res = await self._brain_manager.run_job(
                 job_id=self._brain_job_key(task_id),
+                parent_job_id=self._brain_job_key(parent_task_id) if parent_task_id else None,
+                follow_ups=follow_ups,
                 adapter=adapter,
                 prompt=prompt,
                 model=model,
@@ -943,7 +984,11 @@ class ConversationBridge:
                     and (now - self._last_speech_at) >= self._speech_hangover_seconds
                 ):
                     await self.coordinator.set_mic_active(False)
+                if await self.coordinator.check_report_timeout():
+                    await self.emit_task_ledger()
+                await self._follow_ups.expire()
                 if await self.coordinator.check_idle_timeout():
+                    await self._reset_follow_ups()
                     self._resumption_handle = None
                     self._resumable = False
                     self._pending_context_notes.clear()

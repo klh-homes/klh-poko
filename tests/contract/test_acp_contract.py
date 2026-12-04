@@ -11,7 +11,13 @@ import pytest
 
 from klh_poko.acp.agy import AgyAcpLauncher
 from klh_poko.acp.codex import CodexAcpLauncher
-from klh_poko.acp.manager import AcpBrainManager, AcpLauncher, AcpSession, SpawnSpec
+from klh_poko.acp.manager import (
+    AcpBrainManager,
+    AcpLauncher,
+    AcpSession,
+    FollowUpSessions,
+    SpawnSpec,
+)
 from klh_poko.config import McpServerEntry
 
 FAKE_AGENT_SCRIPT = Path(__file__).resolve().parents[1] / "fixtures" / "fake_acp_agent.py"
@@ -292,3 +298,56 @@ def test_real_launcher_spawn_specs_isolate_home_and_http_mcp_flag(tmp_path: Path
     assert spec_codex.command == ["codex-acp"]
     assert spec_codex.env["HOME"] == str((tmp_path / "codex-home").resolve())
     assert spec_codex.env["OPENAI_API_KEY"] == "sk-test"
+
+
+async def test_follow_up_session_claim_expiry_and_settings(tmp_path: Path, monkeypatch) -> None:
+    now = 0.0
+    cache = FollowUpSessions(lambda: now)
+    launcher = _FakeLauncher("agy", "thought_level")
+    manager = AcpBrainManager(launchers={"agy": launcher}, workspace_dir=tmp_path, mcp_servers={})
+    spawned: list[AcpSession] = []
+    original = AcpSession.spawn
+
+    async def track_spawn(*args, **kwargs):
+        session = await original(*args, **kwargs)
+        spawned.append(session)
+        return session
+
+    monkeypatch.setattr(AcpSession, "spawn", track_spawn)
+
+    async def job(
+        job_id: str, parent: str | None = None, effort: str = "medium", prompt: str = "hello"
+    ) -> None:
+        await manager.run_job(
+            job_id=job_id,
+            parent_job_id=parent,
+            adapter="agy",
+            effort=effort,
+            prompt=prompt,
+            follow_ups=cache,
+        )
+
+    try:
+        await job("first")
+        await job("related", "first")
+        assert len(spawned) == 1
+        await job("independent")
+        assert len(spawned) == 2 and not spawned[0].reusable
+        await job("other-model-settings", "independent", effort="low")
+        assert len(spawned) == 3
+        now += 121
+        await cache.expire()
+        assert not spawned[-1].reusable
+        await job("expired", "other-model-settings", effort="low")
+        assert len(spawned) == 4
+
+        # One caller can take the parent session. Parallel follow-ups never share its IO.
+        active = asyncio.create_task(job("active", "expired", effort="low", prompt="MODE:SLOW"))
+        await asyncio.sleep(0)
+        await job("parallel", "expired", effort="low")
+        assert len(spawned) == 5
+        await cache.close()
+        await active
+        assert all(not session.reusable for session in spawned)
+    finally:
+        await cache.close()

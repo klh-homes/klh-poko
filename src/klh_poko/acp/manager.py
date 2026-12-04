@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import time
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable
@@ -175,6 +176,12 @@ class AcpSession:
         self.config_options: list[AcpConfigOption] = []
         self.effective_model: str | None = None
         self.effective_effort: str | None = None
+
+    @property
+    def reusable(self) -> bool:
+        return (
+            not self._cancelled and self._terminal_error is None and self._proc.returncode is None
+        )
 
     @property
     def stderr_tail(self) -> list[str]:
@@ -548,6 +555,61 @@ class AcpSession:
             )
 
 
+@dataclass(slots=True)
+class IdleSession:
+    job_id: str
+    settings: tuple[str, str | None, str | None]
+    session: AcpSession
+    expires_at: float
+
+
+class FollowUpSessions:
+    """One idle ACP session for the most recently completed job of this conversation."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._idle: IdleSession | None = None
+        self._closed = False
+
+    def take(
+        self, parent_id: str | None, settings: tuple[str, str | None, str | None]
+    ) -> AcpSession | None:
+        idle = self._idle
+        if (
+            idle is None
+            or idle.job_id != parent_id
+            or idle.settings != settings
+            or idle.expires_at <= self._clock()
+            or not idle.session.reusable
+        ):
+            return None
+        self._idle = None
+        return idle.session
+
+    def park(
+        self, job_id: str, settings: tuple[str, str | None, str | None], session: AcpSession
+    ) -> AcpSession | None:
+        """Transfer ownership, returning any displaced process to the caller for cleanup."""
+        if self._closed or not session.reusable:
+            return session
+        previous = self._idle
+        self._idle = IdleSession(job_id, settings, session, self._clock() + 120.0)
+        return previous.session if previous else None
+
+    async def expire(self) -> None:
+        if self._idle and self._idle.expires_at <= self._clock():
+            await self._drop_idle()
+
+    async def close(self) -> None:
+        self._closed = True
+        await self._drop_idle()
+
+    async def _drop_idle(self) -> None:
+        idle, self._idle = self._idle, None
+        if idle:
+            await idle.session.close()
+
+
 class AcpBrainManager:
     """Manages one dedicated ``AcpSession`` per concurrent delegated job."""
 
@@ -581,6 +643,8 @@ class AcpBrainManager:
         prompt: str,
         model: str | None = None,
         effort: str | None = None,
+        follow_ups: FollowUpSessions | None = None,
+        parent_job_id: str | None = None,
         on_chunk: Callable[[str], None] | None = None,
     ) -> AcpSessionResult:
         launcher = self._launchers.get(adapter)
@@ -589,28 +653,29 @@ class AcpBrainManager:
 
         # Reserve job_id BEFORE spawning so cancel_job() racing spawn() is never missed.
         self._reserved_jobs.add(job_id)
-        session: AcpSession | None = None
+        settings = (adapter, model, effort)
+        session = follow_ups.take(parent_job_id, settings) if follow_ups else None
         try:
-            spec = launcher.build_spawn_spec(
-                workspace_dir=self._workspace_dir,
-                mcp_servers=self._mcp_servers,
-            )
-            translated_mcp = launcher.translate_mcp_servers(self._mcp_servers)
-            session = await AcpSession.spawn(
-                spec,
-                permission_timeout_seconds=self._permission_timeout_seconds,
-                max_line_bytes=self._max_line_bytes,
-            )
-            if job_id in self._pre_cancelled_jobs:
-                return AcpSessionResult(text="", stop_reason="cancelled")
-
-            self._active_sessions[job_id] = session
-            await session.initialize_and_open(
-                cwd=self._workspace_dir,
-                mcp_servers=translated_mcp,
-                model=model,
-                effort=effort,
-            )
+            if session is None:
+                spec = launcher.build_spawn_spec(
+                    workspace_dir=self._workspace_dir, mcp_servers=self._mcp_servers
+                )
+                session = await AcpSession.spawn(
+                    spec,
+                    permission_timeout_seconds=self._permission_timeout_seconds,
+                    max_line_bytes=self._max_line_bytes,
+                )
+                if job_id in self._pre_cancelled_jobs:
+                    return AcpSessionResult(text="", stop_reason="cancelled")
+                self._active_sessions[job_id] = session
+                await session.initialize_and_open(
+                    cwd=self._workspace_dir,
+                    mcp_servers=launcher.translate_mcp_servers(self._mcp_servers),
+                    model=model,
+                    effort=effort,
+                )
+            else:
+                self._active_sessions[job_id] = session
             if job_id in self._pre_cancelled_jobs:
                 return AcpSessionResult(
                     text="",
@@ -618,7 +683,14 @@ class AcpBrainManager:
                     effective_model=session.effective_model,
                     effective_effort=session.effective_effort,
                 )
-            return await session.prompt(prompt, on_chunk=on_chunk)
+            result = await session.prompt(prompt, on_chunk=on_chunk)
+            if (
+                follow_ups
+                and result.stop_reason == "end_turn"
+                and job_id not in self._pre_cancelled_jobs
+            ):
+                session = follow_ups.park(job_id, settings, session)
+            return result
         finally:
             self._reserved_jobs.discard(job_id)
             self._pre_cancelled_jobs.discard(job_id)

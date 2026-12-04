@@ -221,7 +221,7 @@ async def test_phase1_milestone_second_command_reconnect_and_idle_delivery(tmp_p
             )
         )
         await _wait_for(lambda: len(live1.tool_responses) >= 1)
-        assert live1.tool_responses[0]["scheduling"] == "SILENT"
+        assert live1.tool_responses[0]["scheduling"] == "WHEN_IDLE"
         assert live1.tool_responses[0]["will_continue"] is True
         assert live1.tool_responses[0]["result"]["task_id"] == "t-1"
 
@@ -266,6 +266,13 @@ async def test_phase1_milestone_second_command_reconnect_and_idle_delivery(tmp_p
                 and rec.exec_status == "completed"
             )
         )
+        notices = [
+            m
+            for m in transport.texts
+            if m.get("role") == "system" and "t-1 完成" in m.get("text", "")
+        ]
+        assert len(notices) == 1
+        assert "working...done" in notices[0]["text"]
         assert live2.text_contexts == []  # Still speaking -> queued, NOT delivered yet!
 
         # 5. User finishes second utterance -> idle -> report delivered via fresh context on live2!

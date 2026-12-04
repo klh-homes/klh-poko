@@ -47,6 +47,31 @@ function logLine(role, text) {
   els.transcriptLog.scrollTop = els.transcriptLog.scrollHeight;
 }
 
+function showSearchGrounding(msg) {
+  const item = document.createElement("div");
+  item.className = "log-item system";
+  item.textContent = ["Google Search", ...msg.queries].join(" · ");
+  for (const source of msg.sources) {
+    if (!/^https?:\/\//i.test(source.uri)) continue;
+    const link = document.createElement("a");
+    link.href = source.uri;
+    link.textContent = source.title;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    item.append(document.createTextNode(" · "), link);
+  }
+  if (msg.suggestions_html) {
+    const suggestions = document.createElement("iframe");
+    suggestions.title = "Google Search suggestions";
+    suggestions.setAttribute("sandbox", "allow-popups allow-popups-to-escape-sandbox");
+    suggestions.referrerPolicy = "no-referrer";
+    suggestions.srcdoc = msg.suggestions_html;
+    item.append(suggestions);
+  }
+  els.transcriptLog.appendChild(item);
+  els.transcriptLog.scrollTop = els.transcriptLog.scrollHeight;
+}
+
 function renderTasks(tasks) {
   els.taskList.replaceChildren();
   if (!tasks.length) {
@@ -245,6 +270,8 @@ function connectWs() {
         logLine("system", `Flushed audio -> epoch ${streamEpoch} (${msg.reason})`);
       } else if (msg.type === "transcript") {
         logLine(msg.role, msg.text);
+      } else if (msg.type === "search_grounding") {
+        showSearchGrounding(msg);
       } else if (msg.type === "task_ledger") {
         renderTasks(msg.tasks || []);
       }

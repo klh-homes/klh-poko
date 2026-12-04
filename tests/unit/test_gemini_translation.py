@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from klh_poko.audio.protocol import SearchGroundingEvent, SearchSource
 from klh_poko.live.base import (
     AudioDeltaEvent,
     DisconnectedEvent,
@@ -32,6 +33,7 @@ def test_build_gemini_live_connect_config() -> None:
         voice="Aoede",
         system_instruction="You are Poko.",
         thinking_level="MINIMAL",
+        input_language="zh-TW",
         tools=[
             ToolDeclaration(
                 name="delegate_task",
@@ -43,10 +45,12 @@ def test_build_gemini_live_connect_config() -> None:
         resumption_handle="handle-abc",
     )
     built = build_gemini_live_connect_config(cfg)
+    assert built["input_audio_transcription"] == {"language_codes": ["zh-TW"]}
     assert built["response_modalities"] == ["AUDIO"]
     assert built["thinking_config"] == {"thinking_level": "MINIMAL"}
     assert built["context_window_compression"] == {"sliding_window": {}}
     assert built["session_resumption"] == {"handle": "handle-abc"}
+    assert {"google_search": {}} in built["tools"]
     decls = built["tools"][0]["function_declarations"]
     assert decls[0]["behavior"] == "NON_BLOCKING"
 
@@ -198,3 +202,39 @@ def test_build_gemini_function_response_sets_typed_scheduling_field() -> None:
     )
     assert fn_idle.scheduling == types.FunctionResponseScheduling.WHEN_IDLE
     assert fn_idle.will_continue is False
+
+
+def test_search_queries_and_sources_are_forwarded_without_audio() -> None:
+    from google.genai import types
+
+    message = types.LiveServerMessage.model_validate(
+        {
+            "serverContent": {
+                "groundingMetadata": {
+                    "webSearchQueries": ["Taipei weather"],
+                    "groundingChunks": [
+                        {"web": {"title": "Weather", "uri": "https://example.com"}}
+                    ],
+                    "searchEntryPoint": {"renderedContent": "<div>suggestions</div>"},
+                }
+            }
+        }
+    )
+    assert translate_gemini_server_message(message) == [
+        SearchGroundingEvent(
+            queries=["Taipei weather"],
+            sources=[SearchSource(title="Weather", uri="https://example.com")],
+            suggestions_html="<div>suggestions</div>",
+        )
+    ]
+
+
+def test_search_activity_with_no_individual_source_urls() -> None:
+    from google.genai import types
+
+    message = types.LiveServerMessage.model_validate(
+        {"serverContent": {"groundingMetadata": {"webSearchQueries": ["Taipei weather"]}}}
+    )
+    assert translate_gemini_server_message(message) == [
+        SearchGroundingEvent(queries=["Taipei weather"], sources=[])
+    ]
