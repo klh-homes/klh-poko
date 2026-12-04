@@ -47,6 +47,7 @@ from klh_poko.home.ha_client import (
     HomeControlExecutor,
     UnconfiguredHomeExecutor,
 )
+from klh_poko.home.ha_mcp import HomeAssistantMcpClient, HomeMcpExecutor
 from klh_poko.live.base import LiveVoiceAdapter
 from klh_poko.live.gemini import GeminiLiveAdapter
 
@@ -140,6 +141,7 @@ def create_app(
     live_factory: Callable[[], LiveVoiceAdapter] | None = None,
     brain_manager: AcpBrainManager | None = None,
     home_executor: HomeControlExecutor | None = None,
+    home_mcp_executor: HomeMcpExecutor | None = None,
 ) -> FastAPI:
     cfg = settings or ServerSettings()
     if cfg.poko_insecure_dev_mode and cfg.poko_host not in LOOPBACK_HOSTS:
@@ -177,14 +179,23 @@ def create_app(
         )
 
     owned_ha_client: HomeAssistantClient | None = None
-    effective_home: HomeControlExecutor
+    owned_ha_mcp_client: HomeAssistantMcpClient | None = None
+    effective_home: HomeControlExecutor = UnconfiguredHomeExecutor()
+    effective_home_mcp: HomeMcpExecutor | None = home_mcp_executor
+
     if home_executor is not None:
         effective_home = home_executor
-    elif cfg.ha_url and cfg.ha_token:
-        owned_ha_client = HomeAssistantClient(base_url=cfg.ha_url, token=cfg.ha_token)
-        effective_home = owned_ha_client
-    else:
-        effective_home = UnconfiguredHomeExecutor()
+    elif effective_home_mcp is None and cfg.ha_url and cfg.ha_token:
+        if loaded_persona.config.home.mode == "mcp":
+            owned_ha_mcp_client = HomeAssistantMcpClient(
+                base_url=cfg.ha_url,
+                token=cfg.ha_token,
+                mcp_path=loaded_persona.config.home.mcp_path,
+            )
+            effective_home_mcp = owned_ha_mcp_client
+        else:
+            owned_ha_client = HomeAssistantClient(base_url=cfg.ha_url, token=cfg.ha_token)
+            effective_home = owned_ha_client
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -193,6 +204,8 @@ def create_app(
         finally:
             if owned_ha_client is not None:
                 await owned_ha_client.aclose()
+            if owned_ha_mcp_client is not None:
+                await owned_ha_mcp_client.aclose()
 
     app = FastAPI(title="klh-poko", version=__version__, lifespan=lifespan)
     owner_sessions: set[str] = set()
@@ -237,7 +250,11 @@ def create_app(
             "live_configured": effective_live_factory is not None,
             "brain_adapter": loaded_persona.config.brain.default_adapter,
             "brain_model": loaded_persona.config.brain.default_model,
-            "ha_configured": not isinstance(effective_home, UnconfiguredHomeExecutor),
+            "ha_mode": loaded_persona.config.home.mode,
+            "ha_configured": (
+                effective_home_mcp is not None
+                or not isinstance(effective_home, UnconfiguredHomeExecutor)
+            ),
             "console_mounted": web_dir is not None,
         }
 
@@ -310,6 +327,7 @@ def create_app(
             live_factory=effective_live_factory,
             brain_manager=effective_brain,
             home_executor=effective_home,
+            home_mcp_executor=effective_home_mcp,
         )
         await bridge.start()
 

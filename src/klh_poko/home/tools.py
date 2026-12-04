@@ -30,43 +30,59 @@ def is_entity_allowed(
     return True
 
 
-def build_live_tool_declarations(*, allow_delegation: bool = True) -> list[ToolDeclaration]:
-    """Return the compact, curated tool surface exposed directly to the Live voice model."""
-    tools: list[ToolDeclaration] = [
-        ToolDeclaration(
-            name="home_control",
-            description=(
-                "Execute a fast allowlisted smart-home action (lights, switches, scenes, "
-                "climate, media_player). Resolve room/device names server-side."
-            ),
-            parameters={
-                "type": "object",
-                "properties": {
-                    "area": {"type": "string", "description": "Room or area name, e.g. 客廳"},
-                    "domain": {
-                        "type": "string",
-                        "enum": ["light", "switch", "scene", "climate", "media_player"],
+def build_live_tool_declarations(
+    *,
+    allow_delegation: bool = True,
+    home_tools: list[ToolDeclaration] | None = None,
+    include_legacy_home_control: bool = True,
+) -> list[ToolDeclaration]:
+    """Return the compact, curated tool surface exposed directly to the Live voice model.
+
+    When HA native MCP tools are supplied via ``home_tools``, those Assist tool declarations
+    replace the legacy single ``home_control`` REST wrapper.
+    """
+    tools: list[ToolDeclaration] = []
+    if home_tools is not None:
+        tools.extend(home_tools)
+    elif include_legacy_home_control:
+        tools.append(
+            ToolDeclaration(
+                name="home_control",
+                description=(
+                    "Execute a fast allowlisted smart-home action (lights, switches, scenes, "
+                    "climate, media_player). Resolve room/device names server-side."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "area": {"type": "string", "description": "Room or area name, e.g. 客廳"},
+                        "domain": {
+                            "type": "string",
+                            "enum": ["light", "switch", "scene", "climate", "media_player"],
+                        },
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "turn_on",
+                                "turn_off",
+                                "toggle",
+                                "set_brightness",
+                                "set_temperature",
+                                "pause",
+                                "play",
+                            ],
+                        },
+                        "target": {
+                            "type": "string",
+                            "description": "Optional device or scene name",
+                        },
+                        "value": {"type": "number", "description": "Optional numeric level"},
                     },
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "turn_on",
-                            "turn_off",
-                            "toggle",
-                            "set_brightness",
-                            "set_temperature",
-                            "pause",
-                            "play",
-                        ],
-                    },
-                    "target": {"type": "string", "description": "Optional device or scene name"},
-                    "value": {"type": "number", "description": "Optional numeric level"},
+                    "required": ["domain", "action"],
                 },
-                "required": ["domain", "action"],
-            },
-            non_blocking=False,
-        ),
-    ]
+                non_blocking=False,
+            )
+        )
 
     if allow_delegation:
         tools.extend(
