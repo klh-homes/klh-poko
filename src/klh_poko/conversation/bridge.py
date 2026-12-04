@@ -259,9 +259,10 @@ class ConversationBridge:
                 await live.send_audio(frame.pcm)
 
     async def handle_barge_in(self, *, played_sample_pos: int) -> None:
-        # Suppress any trailing audio from the currently interrupted provider turn until
-        # the provider signals a turn boundary (InterruptedEvent / ModelIdleEvent / reconnect).
-        if self.coordinator.model_active or self.coordinator.playback_active:
+        # Suppress trailing audio ONLY when the provider is still actively generating an
+        # unfinished turn; if only local playback is draining after ModelIdleEvent, no
+        # further turn-boundary event will arrive so suppressing would mute the next reply.
+        if self.coordinator.model_active:
             self._suppress_provider_audio = True
         await self.coordinator.handle_barge_in(played_sample_pos=played_sample_pos)
         await self.emit_task_ledger()

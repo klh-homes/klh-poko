@@ -68,7 +68,21 @@ def resolve_matching_entity(
     """
     domain_prefix = f"{domain}."
     if target and target.startswith(domain_prefix):
-        return EntityResolution(entity_id=target)
+        if not area or not area.strip():
+            return EntityResolution(entity_id=target)
+        # When both an explicit entity_id AND an area constraint are supplied, verify
+        # the entity matches the supplied area instead of silently bypassing the room check.
+        area_needle = area.strip().lower()
+        for item in states:
+            eid = str(item.get("entity_id", ""))
+            if eid != target:
+                continue
+            attrs = item.get("attributes") or {}
+            friendly = str(attrs.get("friendly_name", "")).lower()
+            if area_needle in f"{eid.lower()} {friendly}":
+                return EntityResolution(entity_id=target)
+            return EntityResolution(entity_id=None)
+        return EntityResolution(entity_id=None)
 
     needles = [n.strip().lower() for n in (area, target) if n and n.strip()]
     matches: list[str] = []
@@ -143,7 +157,7 @@ class HomeAssistantClient:
             return {"ok": False, "error": f"Unsupported action: {action}"}
 
         try:
-            if target and target.startswith(f"{domain}."):
+            if target and target.startswith(f"{domain}.") and not area:
                 resolution = EntityResolution(entity_id=target)
             else:
                 states_resp = await self._client.get("/api/states")

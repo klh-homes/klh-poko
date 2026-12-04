@@ -494,8 +494,26 @@ async def test_bridge_barge_in_suppresses_stale_turn_audio_and_scopes_handles_an
 
         # Audio from the NEXT provider turn plays cleanly on epoch 1.
         live1.push(AudioDeltaEvent(pcm24k=b"\x07\x08" * (OUTPUT_FRAME_BYTES // 2)))
-        await _wait_for(lambda: len(transport.binaries) == 2)
+        live1.push(ModelIdleEvent())
+        await _wait_for(
+            lambda: len(transport.binaries) == 2 and not bridge.coordinator.model_active
+        )
         assert decode_audio_frame(transport.binaries[-1]).stream_epoch == 1
+
+        # Barge-in when ONLY local playback is active (model already idle) MUST NOT mute next reply.
+        await bridge.handle_playback_ack(
+            stream_epoch=1,
+            played_sample_pos=480,
+            playback_active=True,
+        )
+        assert bridge.coordinator.model_active is False
+        assert bridge.coordinator.playback_active is True
+        await bridge.handle_barge_in(played_sample_pos=600)
+        assert bridge._suppress_provider_audio is False
+
+        live1.push(AudioDeltaEvent(pcm24k=b"\x09\x0a" * (OUTPUT_FRAME_BYTES // 2)))
+        await _wait_for(lambda: len(transport.binaries) == 3)
+        assert decode_audio_frame(transport.binaries[-1]).stream_epoch == 2
 
         # P2 #1: Delayed HA call completing after reconnect MUST NOT send stale call_id to live2.
         live1.push(SessionResumptionEvent(handle="old-handle-1", resumable=True))

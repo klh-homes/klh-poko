@@ -77,9 +77,15 @@ def test_resolve_matching_entity_requires_all_constraints_and_unique_match() -> 
     assert res_ambig.entity_id is None
     assert set(res_ambig.ambiguous_candidates) == {"light.living_main", "light.living_strip"}
 
-    # Exact entity_id resolves directly
+    # Exact entity_id resolves directly when no conflicting area is supplied
     res_exact = resolve_matching_entity(states, domain="light", target="light.bedroom_desk")
     assert res_exact.entity_id == "light.bedroom_desk"
+
+    # Exact entity_id with conflicting area MUST NOT bypass the room constraint
+    res_conflict = resolve_matching_entity(
+        states, domain="light", area="廚房", target="light.bedroom_desk"
+    )
+    assert res_conflict.entity_id is None
 
 
 async def test_home_assistant_client_executes_allowlisted_and_blocks_wrong_room_or_ambiguous() -> (
