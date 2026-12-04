@@ -1,0 +1,25 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# Local secrets & runtime state
+.env
+.env.local
+.env.*.local
+state/
+data/
+*.wav
+!tests/fixtures/**/*.wav
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
