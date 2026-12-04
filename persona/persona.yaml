@@ -1,0 +1,46 @@
+name: Poko
+wake_word: Hey Poko
+language: zh-TW
+
+live:
+  provider: gemini
+  model: gemini-4-live
+  voice: Aoede
+  thinking_level: MINIMAL
+  idle_timeout_seconds: 90.0
+  enable_context_compression: true
+  enable_session_resumption: true
+
+  # Phase 3 secondary provider config (hot-swappable on next conversation)
+  openai:
+    model: gpt-live-1.1
+    voice: marin
+
+brain:
+  default_adapter: agy
+  default_model: gemini-4-hydrogen
+  default_effort: high
+  permission_timeout_seconds: 5.0
+  max_concurrent_jobs: 4
+
+  codex:
+    default_model: gpt-6.2-astra
+    default_effort: medium
+
+home:
+  sonos_duck_volume: 0.15
+  allowlisted_domains:
+    - light
+    - switch
+    - scene
+    - climate
+    - media_player
+  allowlisted_entities: []
+
+permissions:
+  guest_can_delegate: false
+  guest_allowlisted_domains:
+    - light
+    - scene
+    - climate
+    - media_player

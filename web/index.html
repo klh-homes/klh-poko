@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Poko Console</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="badge-dot" id="connDot"></span>
+      <strong>Poko Console</strong>
+      <span class="pill" id="rolePill">disconnected</span>
+    </div>
+    <div class="top-actions">
+      <button id="loginBtn" class="btn secondary">Login</button>
+      <button id="sleepBtn" class="btn secondary" disabled>Sleep</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel transcript-panel">
+      <h2>Live Transcript &amp; Events</h2>
+      <div id="transcriptLog" class="log"></div>
+    </section>
+
+    <aside class="sidebar">
+      <section class="panel">
+        <h2>Runtime Controls</h2>
+        <div class="field">
+          <label for="liveProvider">Live Provider (Phase 1/3)</label>
+          <select id="liveProvider" disabled>
+            <option value="gemini">Gemini 4 Live (gemini-4-live)</option>
+            <option value="openai">OpenAI Live (gpt-live-1.1)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="liveThinking">Live Thinking (Phase 1)</label>
+          <select id="liveThinking" disabled>
+            <option value="MINIMAL">MINIMAL (native WHEN_IDLE)</option>
+            <option value="LOW">LOW</option>
+            <option value="MEDIUM">MEDIUM</option>
+            <option value="HIGH">HIGH</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="brainAdapter">Slow Brain ACP (Phase 1/2)</label>
+          <select id="brainAdapter" disabled>
+            <option value="agy">agy acp (gemini-4-hydrogen)</option>
+            <option value="codex">codex-acp (gpt-6.2-astra)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="brainEffort">Brain Effort (Phase 2)</label>
+          <select id="brainEffort" disabled>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high" selected>high</option>
+            <option value="xhigh">xhigh</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="simRole">Caller Role</label>
+          <select id="simRole">
+            <option value="owner">owner</option>
+            <option value="guest">guest (allowlisted HA only)</option>
+          </select>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Background Tasks Ledger</h2>
+        <div id="taskList" class="task-list">
+          <p class="muted">No background tasks yet.</p>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="controls">
+    <div class="btn-row">
+      <button id="toggleMicBtn" class="btn primary">Start Mic</button>
+      <button id="interruptBtn" class="btn warn" disabled>Interrupt / Flush</button>
+    </div>
+    <div class="metrics" id="metricsBar">
+      Epoch: <span id="mEpoch">0</span> │
+      Played: <span id="mPlayed">0</span> samples │
+      Flush: <span id="mFlush">-</span> ms │
+      State: <span id="mState">idle</span>
+    </div>
+  </footer>
+
+  <dialog id="loginDialog">
+    <form id="loginForm" method="dialog">
+      <h3>Owner Login</h3>
+      <p class="muted">Enter <code>POKO_OWNER_TOKEN</code> to authenticate as owner.</p>
+      <input id="tokenInput" type="password" placeholder="Owner token" autocomplete="current-password" />
+      <div class="btn-row">
+        <button type="submit" class="btn primary">Sign in</button>
+        <button type="button" id="cancelLoginBtn" class="btn secondary">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,231 @@
+"""Server settings, persona loader, and runtime workspace view builder."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_ENV_VAR_RE = re.compile(r"\$\{([A-Z0-9_]+)\}")
+
+
+class OpenAILiveConfig(BaseModel):
+    model: str = "gpt-live-1.1"
+    voice: str = "marin"
+
+
+class LiveConfig(BaseModel):
+    provider: Literal["gemini", "openai"] = "gemini"
+    model: str = "gemini-4-live"
+    voice: str = "Aoede"
+    thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"] = "MINIMAL"
+    idle_timeout_seconds: float = 90.0
+    enable_context_compression: bool = True
+    enable_session_resumption: bool = True
+    openai: OpenAILiveConfig = Field(default_factory=OpenAILiveConfig)
+
+
+class CodexBrainConfig(BaseModel):
+    default_model: str = "gpt-6.2-astra"
+    default_effort: str = "medium"
+
+
+class BrainConfig(BaseModel):
+    default_adapter: Literal["agy", "codex"] = "agy"
+    default_model: str = "gemini-4-hydrogen"
+    default_effort: str = "high"
+    permission_timeout_seconds: float = 5.0
+    max_concurrent_jobs: int = 4
+    codex: CodexBrainConfig = Field(default_factory=CodexBrainConfig)
+
+
+class HomeConfig(BaseModel):
+    sonos_duck_volume: float = Field(default=0.15, ge=0.0, le=1.0)
+    allowlisted_domains: list[str] = Field(
+        default_factory=lambda: ["light", "switch", "scene", "climate", "media_player"]
+    )
+    allowlisted_entities: list[str] = Field(default_factory=list)
+
+
+class PermissionsConfig(BaseModel):
+    guest_can_delegate: bool = False
+    guest_allowlisted_domains: list[str] = Field(
+        default_factory=lambda: ["light", "scene", "climate", "media_player"]
+    )
+
+
+class McpServerEntry(BaseModel):
+    transport: Literal["http", "stdio"] = "http"
+    url: str | None = None
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    headers: dict[str, str] = Field(default_factory=dict)
+    env: dict[str, str] = Field(default_factory=dict)
+    enabled: bool = True
+
+
+class PersonaConfig(BaseModel):
+    name: str = "Poko"
+    wake_word: str = "Hey Poko"
+    language: str = "zh-TW"
+    live: LiveConfig = Field(default_factory=LiveConfig)
+    brain: BrainConfig = Field(default_factory=BrainConfig)
+    home: HomeConfig = Field(default_factory=HomeConfig)
+    permissions: PermissionsConfig = Field(default_factory=PermissionsConfig)
+
+
+class LoadedPersona(BaseModel):
+    root_dir: Path
+    config: PersonaConfig
+    soul_md: str
+    agents_md: str
+    mcp_servers: dict[str, McpServerEntry] = Field(default_factory=dict)
+    skills_dir: Path | None = None
+
+    def build_live_system_instruction(self) -> str:
+        """Concise voice instruction for the fast Live model."""
+        parts = [
+            f"You are {self.config.name} (wake word: {self.config.wake_word}).",
+            self.soul_md.strip(),
+        ]
+        return "\n\n".join(p for p in parts if p)
+
+    def build_brain_preamble(self) -> str:
+        """Full persona & operating guidance injected for slow-brain ACP jobs."""
+        parts = [
+            self.soul_md.strip(),
+            self.agents_md.strip(),
+        ]
+        return "\n\n".join(p for p in parts if p)
+
+    def enabled_mcp_servers(self) -> dict[str, McpServerEntry]:
+        return {name: entry for name, entry in self.mcp_servers.items() if entry.enabled}
+
+
+class ServerSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    poko_host: str = "0.0.0.0"
+    poko_port: int = 8765
+    poko_persona_dir: Path = Path("./persona")
+    poko_state_dir: Path = Path("./state")
+    poko_workspace_runtime_dir: Path | None = None
+    poko_web_dir: Path | None = None
+
+    poko_owner_token: str = ""
+    poko_satellite_token: str = ""
+    poko_insecure_dev_mode: bool = False
+
+    gemini_api_key: str = ""
+    openai_api_key: str = ""
+
+    poko_agy_bin: str = "agy"
+    poko_agy_home: Path | None = None
+    poko_codex_bin: str = "codex-acp"
+    poko_codex_home: Path | None = None
+
+    ha_url: str = ""
+    ha_token: str = ""
+
+    @property
+    def resolved_workspace_dir(self) -> Path:
+        return self.poko_workspace_runtime_dir or (self.poko_state_dir / "workspace")
+
+    @property
+    def resolved_agy_home(self) -> Path:
+        return self.poko_agy_home or (self.poko_state_dir / "agy-home")
+
+    @property
+    def resolved_codex_home(self) -> Path:
+        return self.poko_codex_home or (self.poko_state_dir / "codex-home")
+
+
+def _interpolate_env(value: Any, env: dict[str, str]) -> Any:
+    if isinstance(value, str):
+        return _ENV_VAR_RE.sub(lambda m: env.get(m.group(1), ""), value)
+    if isinstance(value, list):
+        return [_interpolate_env(item, env) for item in value]
+    if isinstance(value, dict):
+        return {k: _interpolate_env(v, env) for k, v in value.items()}
+    return value
+
+
+def load_persona(
+    persona_dir: Path,
+    *,
+    env: dict[str, str] | None = None,
+) -> LoadedPersona:
+    """Load persona.yaml, SOUL.md, AGENTS.md, mcp.json, and skills/ from a read-only dir."""
+    root = persona_dir.resolve()
+    effective_env = dict(os.environ) if env is None else env
+
+    yaml_path = root / "persona.yaml"
+    raw_yaml: dict[str, Any] = {}
+    if yaml_path.exists():
+        loaded = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            raw_yaml = loaded
+    config = PersonaConfig.model_validate(raw_yaml)
+
+    soul_path = root / "SOUL.md"
+    soul_md = soul_path.read_text(encoding="utf-8") if soul_path.exists() else ""
+
+    agents_path = root / "AGENTS.md"
+    agents_md = agents_path.read_text(encoding="utf-8") if agents_path.exists() else ""
+
+    mcp_servers: dict[str, McpServerEntry] = {}
+    mcp_path = root / "mcp.json"
+    if mcp_path.exists():
+        raw_mcp = json.loads(mcp_path.read_text(encoding="utf-8"))
+        interpolated = _interpolate_env(raw_mcp.get("mcpServers", {}), effective_env)
+        for name, entry_data in interpolated.items():
+            mcp_servers[name] = McpServerEntry.model_validate(entry_data)
+
+    skills_candidate = root / "skills"
+    skills_dir = skills_candidate if skills_candidate.is_dir() else None
+
+    return LoadedPersona(
+        root_dir=root,
+        config=config,
+        soul_md=soul_md,
+        agents_md=agents_md,
+        mcp_servers=mcp_servers,
+        skills_dir=skills_dir,
+    )
+
+
+def build_workspace_view(persona: LoadedPersona, target_dir: Path) -> Path:
+    """Materialize a clean runtime workspace view for ACP CLIs.
+
+    Produces root ``AGENTS.md`` (combining SOUL.md + AGENTS.md) and ``.agents/skills/``
+    without ever writing into the read-only persona source directory.
+    """
+    workspace = target_dir.resolve()
+    workspace.mkdir(parents=True, exist_ok=True)
+
+    effective_agents = persona.build_brain_preamble()
+    (workspace / "AGENTS.md").write_text(effective_agents + "\n", encoding="utf-8")
+
+    agents_skills_dir = workspace / ".agents" / "skills"
+    if agents_skills_dir.exists() or agents_skills_dir.is_symlink():
+        if agents_skills_dir.is_symlink() or agents_skills_dir.is_file():
+            agents_skills_dir.unlink()
+        else:
+            shutil.rmtree(agents_skills_dir)
+
+    if persona.skills_dir is not None:
+        agents_skills_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(persona.skills_dir, agents_skills_dir)
+
+    return workspace

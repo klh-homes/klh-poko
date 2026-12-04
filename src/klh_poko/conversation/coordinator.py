@@ -1,0 +1,341 @@
+"""Conversation coordinator managing independent lifetimes, cancellation, and idle delivery."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Awaitable, Callable
+from typing import Protocol
+
+from klh_poko.audio.protocol import FlushCommand, StateEvent
+from klh_poko.conversation.ledger import CallerRole, TaskLedger, TaskRecord
+
+
+class ConversationSink(Protocol):
+    """Side-effect boundary so L1 unit tests can inject a deterministic fake sink."""
+
+    async def send_flush(self, cmd: FlushCommand) -> None: ...
+
+    async def deliver_task_report(self, record: TaskRecord) -> None: ...
+
+    async def cancel_brain_job(self, task_id: str) -> str | None:
+        """Cancel the owning ACP session; returns optional side-effect note."""
+        ...
+
+    async def emit_state(self, event: StateEvent) -> None: ...
+
+    async def emit_wake_reminder(self, tasks: list[TaskRecord]) -> None: ...
+
+
+class ConversationCoordinator:
+    """Owns independent mic/model/playback lifetimes, 3 cancellation paths, and idle queue."""
+
+    def __init__(
+        self,
+        *,
+        conversation_id: str,
+        caller_role: CallerRole,
+        sink: ConversationSink,
+        ledger: TaskLedger | None = None,
+        idle_timeout_seconds: float = 90.0,
+        guest_can_delegate: bool = False,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.conversation_id = conversation_id
+        self.caller_role: CallerRole = caller_role
+        self.sink = sink
+        self.ledger = ledger if ledger is not None else TaskLedger()
+        self.idle_timeout_seconds = idle_timeout_seconds
+        self.guest_can_delegate = guest_can_delegate
+        self._clock = clock
+
+        self.awake: bool = False
+        self.mic_active: bool = False
+        self.model_active: bool = False
+        self.playback_active: bool = False
+        self.stream_epoch: int = 0
+        self.played_sample_pos: int = 0
+        self.last_activity_at: float = self._clock()
+        self._speaking_task_id: str | None = None
+
+    @property
+    def is_idle(self) -> bool:
+        return not self.mic_active and not self.model_active and not self.playback_active
+
+    def can_delegate_task(self) -> bool:
+        if self.caller_role == "owner":
+            return True
+        return self.guest_can_delegate
+
+    def snapshot_state(self) -> StateEvent:
+        return StateEvent(
+            conversation_id=self.conversation_id,
+            caller_role=self.caller_role,
+            awake=self.awake,
+            mic_active=self.mic_active,
+            model_active=self.model_active,
+            playback_active=self.playback_active,
+            stream_epoch=self.stream_epoch,
+            played_sample_pos=self.played_sample_pos,
+        )
+
+    async def wake(self) -> list[TaskRecord]:
+        """Wake the conversation and surface any tasks retained while sleeping."""
+        self.awake = True
+        self.last_activity_at = self._clock()
+        await self.sink.emit_state(self.snapshot_state())
+
+        retained = self.ledger.retained_for_wake_reminder(self.conversation_id)
+        if retained:
+            await self.sink.emit_wake_reminder(retained)
+        return retained
+
+    async def sleep(self) -> None:
+        """Transition conversation to sleep; settle speaking report and retain undelivered ones."""
+        now = self._clock()
+        if self._speaking_task_id is not None:
+            speaking = self.ledger.get(self.conversation_id, self._speaking_task_id)
+            if speaking is not None and speaking.delivery_status == "speaking":
+                start = speaking.report_start_sample or 0
+                played = max(0, self.played_sample_pos - start)
+                speaking.played_samples = played
+                speaking.delivery_status = (
+                    "partially_played" if played > 0 else "retained_in_console"
+                )
+                speaking.updated_at = now
+            self._speaking_task_id = None
+
+        self.awake = False
+        self.mic_active = False
+        self.model_active = False
+        self.playback_active = False
+        for record in self.ledger.pending_deliveries(self.conversation_id):
+            record.delivery_status = "retained_in_console"
+            record.updated_at = now
+        await self.sink.emit_state(self.snapshot_state())
+
+    async def check_idle_timeout(self) -> bool:
+        """Sleep if awake, fully idle, and elapsed silence exceeds ``idle_timeout_seconds``."""
+        if not self.awake or not self.is_idle:
+            return False
+        if (self._clock() - self.last_activity_at) >= self.idle_timeout_seconds:
+            await self.sleep()
+            return True
+        return False
+
+    async def set_mic_active(self, active: bool) -> None:
+        self.mic_active = active
+        if active:
+            self.last_activity_at = self._clock()
+        await self.sink.emit_state(self.snapshot_state())
+        if not active:
+            await self.try_deliver_idle_reports()
+
+    async def set_model_active(
+        self,
+        active: bool,
+        *,
+        final_sample_pos: int | None = None,
+    ) -> None:
+        self.model_active = active
+        if active:
+            self.last_activity_at = self._clock()
+        elif self._speaking_task_id is not None:
+            record = self.ledger.get(self.conversation_id, self._speaking_task_id)
+            if record is not None and final_sample_pos is not None:
+                record.report_end_sample = final_sample_pos
+            self._maybe_settle_spoken_report()
+
+        await self.sink.emit_state(self.snapshot_state())
+        if not active:
+            await self.try_deliver_idle_reports()
+
+    async def handle_playback_ack(
+        self,
+        *,
+        stream_epoch: int,
+        played_sample_pos: int,
+        playback_active: bool,
+    ) -> None:
+        if stream_epoch != self.stream_epoch:
+            return
+        self.played_sample_pos = max(self.played_sample_pos, played_sample_pos)
+        self.playback_active = playback_active
+        if playback_active:
+            self.last_activity_at = self._clock()
+        else:
+            self._maybe_settle_spoken_report()
+
+        await self.sink.emit_state(self.snapshot_state())
+        if not playback_active:
+            await self.try_deliver_idle_reports()
+
+    def _maybe_settle_spoken_report(self) -> None:
+        """Mark the active report spoken only after generation AND full playback finish."""
+        if self._speaking_task_id is None or self.model_active or self.playback_active:
+            return
+        record = self.ledger.get(self.conversation_id, self._speaking_task_id)
+        if record is None or record.delivery_status != "speaking":
+            self._speaking_task_id = None
+            return
+        start = record.report_start_sample or 0
+        if record.report_end_sample is not None:
+            if self.played_sample_pos < record.report_end_sample:
+                return
+        elif self.played_sample_pos <= start:
+            # Wait for at least one playback ACK confirming audio actually played and drained.
+            return
+        record.played_samples = max(0, self.played_sample_pos - start)
+        record.delivery_status = "spoken"
+        record.updated_at = self._clock()
+        self._speaking_task_id = None
+
+    # --- Three Cancellation Paths ---
+
+    async def handle_barge_in(
+        self,
+        *,
+        played_sample_pos: int | None = None,
+        reason: str = "barge_in",
+    ) -> int:
+        """Path 1: Ordinary barge-in immediately flushes playout and preserves ACP jobs."""
+        if played_sample_pos is not None:
+            self.played_sample_pos = max(self.played_sample_pos, played_sample_pos)
+
+        if self._speaking_task_id is not None:
+            record = self.ledger.get(self.conversation_id, self._speaking_task_id)
+            if record is not None and record.delivery_status == "speaking":
+                start = record.report_start_sample or 0
+                record.played_samples = max(0, self.played_sample_pos - start)
+                record.delivery_status = "partially_played"
+                record.updated_at = self._clock()
+            self._speaking_task_id = None
+
+        self.stream_epoch += 1
+        self.playback_active = False
+        self.model_active = False
+        self.last_activity_at = self._clock()
+        await self.sink.send_flush(FlushCommand(stream_epoch=self.stream_epoch, reason=reason))
+        await self.sink.emit_state(self.snapshot_state())
+        return self.stream_epoch
+
+    async def cancel_task(self, task_id: str) -> TaskRecord | None:
+        """Path 2: Explicit user cancellation sends ACP session/cancel to the owning job."""
+        record = self.ledger.get(self.conversation_id, task_id)
+        if record is None:
+            return None
+        if record.exec_status in ("completed", "failed", "cancelled"):
+            if record.delivery_status == "pending":
+                record.delivery_status = "suppressed"
+                record.updated_at = self._clock()
+            return record
+
+        # Mark cancelled/suppressed BEFORE awaiting I/O so an interleaving
+        # completion cannot deliver a stale report while cancellation is in flight.
+        cancelled_record = self.ledger.mark_cancelled(
+            self.conversation_id,
+            task_id,
+            self._clock(),
+        )
+        side_effect_note = await self.sink.cancel_brain_job(task_id)
+        if side_effect_note:
+            cancelled_record.side_effect_note = side_effect_note
+            cancelled_record.updated_at = self._clock()
+        return cancelled_record
+
+    async def handle_provider_tool_cancellation(self, call_ids: list[str]) -> list[TaskRecord]:
+        """Path 3: Gemini toolCallCancellation cancels strictly the listed call IDs."""
+        cancelled: list[TaskRecord] = []
+        for call_id in call_ids:
+            record = self.ledger.get_by_call_id(self.conversation_id, call_id)
+            if record is None:
+                continue
+            updated = await self.cancel_task(record.task_id)
+            if updated is not None:
+                cancelled.append(updated)
+        return cancelled
+
+    # --- Task Lifecycle & Idle Delivery ---
+
+    def register_task(
+        self,
+        *,
+        task_id: str,
+        description: str,
+        provider_call_id: str | None = None,
+        adapter: str = "agy",
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> TaskRecord:
+        if not self.can_delegate_task():
+            raise PermissionError(
+                f"Caller role '{self.caller_role}' is not permitted to delegate ACP tasks"
+            )
+        now = self._clock()
+        record = TaskRecord(
+            conversation_id=self.conversation_id,
+            task_id=task_id,
+            description=description,
+            provider_call_id=provider_call_id,
+            adapter=adapter,
+            model=model,
+            effort=effort,
+            exec_status="running",
+            created_at=now,
+            updated_at=now,
+        )
+        return self.ledger.register(record)
+
+    async def on_task_completed(self, task_id: str, result_text: str) -> TaskRecord:
+        now = self._clock()
+        record = self.ledger.mark_completed(self.conversation_id, task_id, result_text, now)
+        if record.delivery_status == "suppressed":
+            return record
+        if not self.awake:
+            record.delivery_status = "retained_in_console"
+            record.updated_at = now
+            return record
+        await self.try_deliver_idle_reports()
+        return record
+
+    async def on_task_failed(self, task_id: str, error_text: str) -> TaskRecord:
+        now = self._clock()
+        record = self.ledger.mark_failed(self.conversation_id, task_id, error_text, now)
+        if record.delivery_status == "suppressed":
+            return record
+        if not self.awake:
+            record.delivery_status = "retained_in_console"
+            record.updated_at = now
+            return record
+        await self.try_deliver_idle_reports()
+        return record
+
+    async def on_live_reconnected(self, surviving_call_ids: set[str]) -> list[TaskRecord]:
+        reconciled = self.ledger.reconcile_reconnect(
+            self.conversation_id,
+            surviving_call_ids,
+            self._clock(),
+        )
+        await self.try_deliver_idle_reports()
+        return reconciled
+
+    async def try_deliver_idle_reports(self) -> TaskRecord | None:
+        """Deliver one completed report when awake and mic, model, and playback are all idle."""
+        if not self.awake or not self.is_idle or self._speaking_task_id is not None:
+            return None
+        pending = self.ledger.pending_deliveries(self.conversation_id)
+        if not pending:
+            return None
+
+        record = pending[0]
+        record.delivery_status = "speaking"
+        record.report_start_sample = self.played_sample_pos
+        record.updated_at = self._clock()
+        self._speaking_task_id = record.task_id
+        self.model_active = True
+        self.last_activity_at = self._clock()
+        await self.sink.deliver_task_report(record)
+        return record
+
+
+# Helper type alias for async callbacks
+AsyncCallback = Callable[[], Awaitable[None]]

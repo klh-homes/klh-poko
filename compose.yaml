@@ -1,0 +1,16 @@
+services:
+  klh-poko:
+    build: .
+    container_name: klh-poko
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8765:8765"
+    volumes:
+      # Persona is mounted read-only; runtime state & isolated CLI homes share /state
+      - ./persona:/persona:ro
+      - poko_state:/state
+
+volumes:
+  poko_state:
