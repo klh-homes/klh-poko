@@ -41,6 +41,24 @@ def _make_client(
     return TestClient(app)
 
 
+def test_codex_default_and_switch_back_to_agy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("POKO_BRAIN_ADAPTER", "codex")
+    client = _make_client(tmp_path)
+    health = client.get("/healthz").json()
+    assert (health["brain_adapter"], health["brain_model"]) == ("codex", "gpt-6.2-astra")
+    with client.websocket_connect(
+        "/ws/audio", headers={"Authorization": "Bearer owner-secret"}
+    ) as ws:
+        initial = ws.receive_json()
+        assert (initial["brain_adapter"], initial["brain_effort"]) == ("codex", "medium")
+        assert ws.receive_json()["type"] == "task_ledger"
+        ws.send_json({"type": "runtime_override", "brain_adapter": "agy"})
+        updated = ws.receive_json()
+        assert (updated["brain_adapter"], updated["brain_effort"]) == ("agy", "high")
+
+
 def test_healthz_console_routes_and_auth_boundaries(tmp_path: Path) -> None:
     client = _make_client(tmp_path)
 

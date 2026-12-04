@@ -45,6 +45,10 @@ class BrainConfig(BaseModel):
     max_concurrent_jobs: int = 4
     codex: CodexBrainConfig = Field(default_factory=CodexBrainConfig)
 
+    def defaults_for(self, adapter: Literal["agy", "codex"]) -> tuple[str, str]:
+        defaults = self.codex if adapter == "codex" else self
+        return defaults.default_model, defaults.default_effort
+
 
 class HomeConfig(BaseModel):
     mode: Literal["assist_mcp", "rest"] = "assist_mcp"
@@ -140,6 +144,7 @@ class ServerSettings(BaseSettings):
     gemini_api_key: str = ""
     openai_api_key: str = ""
 
+    poko_brain_adapter: Literal["agy", "codex"] | None = None
     poko_agy_bin: str = "agy"
     poko_agy_home: Path | None = None
     poko_codex_bin: str = "codex-acp"
