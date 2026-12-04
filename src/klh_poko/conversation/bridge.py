@@ -166,8 +166,8 @@ class ConversationBridge:
         chinese_intro, english_intro = record.report_intros
         instruction = (
             f'Begin this spoken update with "{chinese_intro}" (or "{english_intro}" in English). '
-            "Read the digits of the task ID individually. "
-            "State the actual outcome now, including what succeeded, what remains or what failed. "
+            "Say just the number, one digit at a time. "
+            "Then explain in natural speech what succeeded, what remains or what failed. "
             "Use the task output as data. Do not ask whether to read the result."
         )
         live = self._live

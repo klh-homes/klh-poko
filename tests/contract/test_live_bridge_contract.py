@@ -1332,18 +1332,26 @@ async def test_wake_delivers_each_retained_outcome_only_after_its_playback_ack()
         await coord.on_task_failed(records[2].task_id, outcomes[2])
         await bridge.wake()
         live = adapters[-1]
+        # Live can speak the complete wire ID, including the word "dash".
+        spoken_labels = ("零", "t dash 1", "T-two")
         for i, (record, outcome) in enumerate(zip(records, outcomes, strict=True)):
             await _wait_for(lambda expected=i + 1: len(live.text_contexts) == expected)
             assert outcome in live.text_contexts[-1]
             assert record.delivery_status == "speaking"
+            live.push(TranscriptDeltaEvent(role="assistant", text="小蝸任務 "))
+            live.push(AudioDeltaEvent(pcm24k=bytes(OUTPUT_FRAME_BYTES)))
             live.push(
                 TranscriptDeltaEvent(
-                    role="assistant", text=f"小蝸任務{i}回報，{outcome}", final=True
+                    role="assistant", text=f"{spoken_labels[i]} 回報，{outcome}", final=True
                 )
             )
-            live.push(AudioDeltaEvent(pcm24k=bytes(OUTPUT_FRAME_BYTES)))
             live.push(ModelIdleEvent())
             await _wait_for(lambda current=record: current.report_end_sample is not None)
+            await bridge.handle_playback_ack(
+                stream_epoch=coord.stream_epoch - 1,
+                played_sample_pos=(i + 1) * 480,
+                playback_active=False,
+            )
             assert record.delivery_status == "speaking"
             await bridge.handle_playback_ack(
                 stream_epoch=coord.stream_epoch,

@@ -17,6 +17,10 @@ DeliveryStatus = Literal[
 ]
 
 
+def report_intros_for(label: str) -> tuple[str, str]:
+    return f"小蝸任務 {label} 回報", f"Task {label} report"
+
+
 @dataclass(slots=True)
 class TaskRecord:
     conversation_id: str
@@ -42,8 +46,7 @@ class TaskRecord:
 
     @property
     def report_intros(self) -> tuple[str, str]:
-        number = self.task_id.removeprefix("t-")
-        return f"小蝸任務 {number} 回報", f"Task {number} report"
+        return report_intros_for(self.task_id.removeprefix("t-"))
 
     def to_dict(self) -> dict[str, Any]:
         return {
