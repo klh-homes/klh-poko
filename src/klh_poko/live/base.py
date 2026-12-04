@@ -7,6 +7,8 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from klh_poko.audio.protocol import SearchGroundingEvent
+
 SchedulingMode = Literal["WHEN_IDLE", "INTERRUPT", "SILENT"]
 
 
@@ -28,6 +30,7 @@ class LiveSessionConfig:
     enable_context_compression: bool = True
     enable_session_resumption: bool = True
     resumption_handle: str | None = None
+    input_language: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +85,7 @@ class DisconnectedEvent:
 
 LiveEvent = (
     AudioDeltaEvent
+    | SearchGroundingEvent
     | TranscriptDeltaEvent
     | InterruptedEvent
     | ToolCallEvent

@@ -91,7 +91,9 @@ def build_live_tool_declarations(
                     name="delegate_task",
                     description=(
                         "Dispatch a complex, multi-step, MCP, or personal task asynchronously "
-                        "to Poko's slow brain (ACP) while continuing the voice conversation."
+                        "to Poko's slow brain (ACP). Use this once for each new request explicitly "
+                        "addressed to the slow brain (慢腦), even for simple tasks. Confirm "
+                        "dispatch after receiving a task_id. Use check_task_status for progress."
                     ),
                     parameters={
                         "type": "object",
@@ -99,6 +101,13 @@ def build_live_tool_declarations(
                             "task": {
                                 "type": "string",
                                 "description": "Clear, self-contained task description.",
+                            },
+                            "continue_task_id": {
+                                "type": "string",
+                                "description": (
+                                    "For a related follow-up, the prior completed task ID. "
+                                    "Omit for independent work. Keep task self-contained."
+                                ),
                             },
                             "effort": {
                                 "type": "string",

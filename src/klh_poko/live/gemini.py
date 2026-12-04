@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from typing import Any
 
+from klh_poko.audio.protocol import SearchGroundingEvent, SearchSource
 from klh_poko.live.base import (
     AudioDeltaEvent,
     DisconnectedEvent,
@@ -52,12 +53,17 @@ def build_gemini_live_connect_config(config: LiveSessionConfig) -> dict[str, Any
                 }
             }
         },
-        "input_audio_transcription": {},
+        "input_audio_transcription": (
+            {"language_codes": [config.input_language]} if config.input_language else {}
+        ),
         "output_audio_transcription": {},
     }
 
+    tools: list[dict[str, Any]] = []
     if function_declarations:
-        payload["tools"] = [{"function_declarations": function_declarations}]
+        tools.append({"function_declarations": function_declarations})
+    tools.append({"google_search": {}})
+    payload["tools"] = tools
 
     if config.enable_context_compression:
         payload["context_window_compression"] = {"sliding_window": {}}
@@ -118,6 +124,23 @@ def translate_gemini_server_message(msg: Any) -> list[LiveEvent]:
     if server_content is not None:
         if getattr(server_content, "interrupted", False):
             events.append(InterruptedEvent())
+
+        grounding = getattr(server_content, "grounding_metadata", None)
+        if grounding:
+            queries = grounding.web_search_queries or []
+            sources = [
+                SearchSource(title=chunk.web.title or chunk.web.uri, uri=chunk.web.uri)
+                for chunk in grounding.grounding_chunks or []
+                if chunk.web and chunk.web.uri
+            ]
+            entry = grounding.search_entry_point
+            suggestions = entry.rendered_content if entry else ""
+            if queries or sources or suggestions:
+                events.append(
+                    SearchGroundingEvent(
+                        queries=queries, sources=sources, suggestions_html=suggestions or ""
+                    )
+                )
 
         input_tx = getattr(server_content, "input_transcription", None)
         if input_tx is not None and getattr(input_tx, "text", None):
@@ -224,6 +247,10 @@ class GeminiLiveAdapter(LiveVoiceAdapter):
     async def send_text_context(self, text: str, *, end_of_turn: bool = True) -> None:
         if self._session is None:
             raise RuntimeError("GeminiLiveAdapter is not connected")
+        if end_of_turn:
+            # The microphone stays on during an announcement. Use the same realtime input stream.
+            await self._session.send_realtime_input(text=text)
+            return
         await self._session.send_client_content(
             turns={"role": "user", "parts": [{"text": text}]},
             turn_complete=end_of_turn,

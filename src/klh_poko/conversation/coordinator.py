@@ -13,6 +13,11 @@ from klh_poko.conversation.ledger import CallerRole, TaskLedger, TaskRecord
 class ConversationSink(Protocol):
     """Side-effect boundary so L1 unit tests can inject a deterministic fake sink."""
 
+    @property
+    def output_sample_pos(self) -> int: ...
+
+    async def emit_task_result(self, record: TaskRecord) -> None: ...
+
     async def send_flush(self, cmd: FlushCommand) -> None: ...
 
     async def deliver_task_report(self, record: TaskRecord) -> None: ...
@@ -24,6 +29,9 @@ class ConversationSink(Protocol):
     async def emit_state(self, event: StateEvent) -> None: ...
 
     async def emit_wake_reminder(self, tasks: list[TaskRecord]) -> None: ...
+
+
+REPORT_RESPONSE_TIMEOUT_SECONDS = 15.0
 
 
 class ConversationCoordinator:
@@ -157,6 +165,11 @@ class ConversationCoordinator:
         self.mic_active = active
         if active:
             self.last_activity_at = self._clock()
+            record = self._unanswered_report()
+            if record is not None:
+                record.delivery_status = "retained_in_console"
+                record.updated_at = self._clock()
+                self._speaking_task_id = None
         await self.sink.emit_state(self.snapshot_state())
         if not active:
             await self.try_deliver_idle_reports()
@@ -172,10 +185,16 @@ class ConversationCoordinator:
             self.last_activity_at = self._clock()
         elif self._speaking_task_id is not None:
             record = self.ledger.get(self.conversation_id, self._speaking_task_id)
-            if record is not None and final_sample_pos is not None:
+            if (
+                record is not None
+                and record.report_end_sample is None
+                and final_sample_pos is not None
+            ):
                 start = record.report_start_sample or 0
                 if final_sample_pos > start:
                     record.report_end_sample = final_sample_pos
+                else:
+                    self._release_unheard_report(record)
             self._maybe_settle_spoken_report()
 
         await self.sink.emit_state(self.snapshot_state())
@@ -214,6 +233,30 @@ class ConversationCoordinator:
         await self.sink.emit_state(self.snapshot_state())
         await self.try_deliver_idle_reports()
 
+    def _unanswered_report(self) -> TaskRecord | None:
+        if self._speaking_task_id is None or self.model_active:
+            return None
+        record = self.ledger.get(self.conversation_id, self._speaking_task_id)
+        if record is None or record.report_start_sample != self.sink.output_sample_pos:
+            return None
+        return record
+
+    def _release_unheard_report(self, record: TaskRecord) -> None:
+        # Retry once as a fresh announcement. The terminal tool response is single-use.
+        self._speaking_task_id = None
+        record.delivery_status = "retained_in_console" if record.report_retried else "pending"
+        record.needs_fresh_context_delivery = True
+        record.report_retried = True
+        record.updated_at = self._clock()
+
+    async def check_report_timeout(self) -> bool:
+        record = self._unanswered_report()
+        if record is None or self._clock() - record.updated_at < REPORT_RESPONSE_TIMEOUT_SECONDS:
+            return False
+        self._release_unheard_report(record)
+        await self.try_deliver_idle_reports()
+        return True
+
     def _maybe_settle_spoken_report(self) -> None:
         """Mark the active report spoken only after generation AND actual playback finish."""
         if self._speaking_task_id is None or self.model_active or self.playback_active:
@@ -223,15 +266,10 @@ class ConversationCoordinator:
             self._speaking_task_id = None
             return
         start = record.report_start_sample or 0
-        # Never mark an unheard report spoken: require positive rendered sample progress.
-        if self.played_sample_pos <= start:
+        end = record.report_end_sample
+        if end is None or self.played_sample_pos < end:
             return
-        if (
-            record.report_end_sample is not None
-            and self.played_sample_pos < record.report_end_sample
-        ):
-            return
-        record.played_samples = self.played_sample_pos - start
+        record.played_samples = end - start
         record.delivery_status = "spoken"
         record.updated_at = self._clock()
         self._speaking_task_id = None
@@ -335,24 +373,20 @@ class ConversationCoordinator:
     async def on_task_completed(self, task_id: str, result_text: str) -> TaskRecord:
         now = self._clock()
         record = self.ledger.mark_completed(self.conversation_id, task_id, result_text, now)
-        if record.delivery_status == "suppressed":
-            return record
-        if not self.awake:
-            record.delivery_status = "retained_in_console"
-            record.updated_at = now
-            return record
-        await self.try_deliver_idle_reports()
-        return record
+        return await self._notify_task_result(record)
 
     async def on_task_failed(self, task_id: str, error_text: str) -> TaskRecord:
         now = self._clock()
         record = self.ledger.mark_failed(self.conversation_id, task_id, error_text, now)
+        return await self._notify_task_result(record)
+
+    async def _notify_task_result(self, record: TaskRecord) -> TaskRecord:
         if record.delivery_status == "suppressed":
             return record
         if not self.awake:
             record.delivery_status = "retained_in_console"
-            record.updated_at = now
-            return record
+            record.updated_at = self._clock()
+        await self.sink.emit_task_result(record)
         await self.try_deliver_idle_reports()
         return record
 
@@ -380,11 +414,10 @@ class ConversationCoordinator:
 
         record = pending[0]
         record.delivery_status = "speaking"
-        record.report_start_sample = self.played_sample_pos
+        record.report_start_sample = self.sink.output_sample_pos
         record.report_end_sample = None
         record.updated_at = self._clock()
         self._speaking_task_id = record.task_id
-        self.model_active = True
         self.last_activity_at = self._clock()
         try:
             await self.sink.deliver_task_report(record)

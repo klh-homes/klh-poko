@@ -218,6 +218,18 @@ class StateEvent(BaseModel):
     played_sample_pos: int
 
 
+class SearchSource(BaseModel):
+    title: str
+    uri: str
+
+
+class SearchGroundingEvent(BaseModel):
+    type: Literal["search_grounding"] = "search_grounding"
+    queries: list[str]
+    sources: list[SearchSource]
+    suggestions_html: str = ""
+
+
 class TranscriptEvent(BaseModel):
     type: Literal["transcript"] = "transcript"
     role: Literal["user", "assistant", "system"]
