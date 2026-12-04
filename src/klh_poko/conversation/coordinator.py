@@ -90,12 +90,24 @@ class ConversationCoordinator:
         return retained
 
     async def sleep(self) -> None:
-        """Transition conversation to sleep; retain undelivered task results in Console."""
+        """Transition conversation to sleep; settle speaking report and retain undelivered ones."""
+        now = self._clock()
+        if self._speaking_task_id is not None:
+            speaking = self.ledger.get(self.conversation_id, self._speaking_task_id)
+            if speaking is not None and speaking.delivery_status == "speaking":
+                start = speaking.report_start_sample or 0
+                played = max(0, self.played_sample_pos - start)
+                speaking.played_samples = played
+                speaking.delivery_status = (
+                    "partially_played" if played > 0 else "retained_in_console"
+                )
+                speaking.updated_at = now
+            self._speaking_task_id = None
+
         self.awake = False
         self.mic_active = False
         self.model_active = False
         self.playback_active = False
-        now = self._clock()
         for record in self.ledger.pending_deliveries(self.conversation_id):
             record.delivery_status = "retained_in_console"
             record.updated_at = now
@@ -192,20 +204,25 @@ class ConversationCoordinator:
                 record.updated_at = self._clock()
             return record
 
-        side_effect_note = await self.sink.cancel_brain_job(task_id)
-        return self.ledger.mark_cancelled(
+        # Mark cancelled/suppressed BEFORE awaiting I/O so an interleaving
+        # completion cannot deliver a stale report while cancellation is in flight.
+        cancelled_record = self.ledger.mark_cancelled(
             self.conversation_id,
             task_id,
             self._clock(),
-            side_effect_note=side_effect_note,
         )
+        side_effect_note = await self.sink.cancel_brain_job(task_id)
+        if side_effect_note:
+            cancelled_record.side_effect_note = side_effect_note
+            cancelled_record.updated_at = self._clock()
+        return cancelled_record
 
     async def handle_provider_tool_cancellation(self, call_ids: list[str]) -> list[TaskRecord]:
         """Path 3: Gemini toolCallCancellation cancels strictly the listed call IDs."""
         cancelled: list[TaskRecord] = []
         for call_id in call_ids:
-            record = self.ledger.get_by_call_id(call_id)
-            if record is None or record.conversation_id != self.conversation_id:
+            record = self.ledger.get_by_call_id(self.conversation_id, call_id)
+            if record is None:
                 continue
             updated = await self.cancel_task(record.task_id)
             if updated is not None:

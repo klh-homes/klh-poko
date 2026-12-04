@@ -110,3 +110,62 @@ async def test_sonos_relinquishes_ownership_on_manual_volume_or_regroup() -> Non
     }
     assert backend.speakers["media_player.living"].volume_level == 0.70
     assert backend.speakers["media_player.dining"].volume_level == 0.15
+
+
+async def test_sonos_serializes_concurrent_acquire_release_and_retries_after_error() -> None:
+    import asyncio
+
+    read_started = asyncio.Event()
+    allow_read_finish = asyncio.Event()
+    fail_once = True
+
+    class _FlakyBackend(FakeSonosBackend):
+        async def get_states(self, entity_ids: list[str]) -> list[SonosSpeakerState]:
+            if not read_started.is_set():
+                read_started.set()
+                await allow_read_finish.wait()
+            return await super().get_states(entity_ids)
+
+        async def set_volume(self, entity_id: str, volume_level: float) -> None:
+            nonlocal fail_once
+            if volume_level == 0.50 and fail_once:
+                fail_once = False
+                raise RuntimeError("transient HA timeout")
+            await super().set_volume(entity_id, volume_level)
+
+    backend = _FlakyBackend(
+        {
+            "media_player.living": SonosSpeakerState(
+                entity_id="media_player.living",
+                state="playing",
+                volume_level=0.50,
+            )
+        }
+    )
+    mgr = SonosDuckingManager(
+        backend=backend,
+        target_entities=["media_player.living"],
+        duck_volume=0.15,
+    )
+
+    acq_task = asyncio.create_task(mgr.acquire_lease("c1"))
+    await asyncio.wait_for(read_started.wait(), timeout=2.0)
+
+    # Release starts while acquire is mid-await -> lock serializes them.
+    rel_task = asyncio.create_task(mgr.release_lease("c1"))
+    allow_read_finish.set()
+    await acq_task
+
+    # First release hits transient error -> tracked restoration record MUST stay intact.
+    try:
+        await rel_task
+    except RuntimeError:
+        pass
+    assert mgr.tracked_entities == ["media_player.living"]
+    assert backend.speakers["media_player.living"].volume_level == 0.15
+
+    # Retrying release restores original volume cleanly.
+    outcomes = await mgr.release_lease("c1")
+    assert outcomes == {"media_player.living": "restored"}
+    assert backend.speakers["media_player.living"].volume_level == 0.50
+    assert mgr.tracked_entities == []

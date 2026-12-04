@@ -121,9 +121,11 @@ class ServerSettings(BaseSettings):
     poko_persona_dir: Path = Path("./persona")
     poko_state_dir: Path = Path("./state")
     poko_workspace_runtime_dir: Path | None = None
+    poko_web_dir: Path | None = None
 
     poko_owner_token: str = ""
     poko_satellite_token: str = ""
+    poko_insecure_dev_mode: bool = False
 
     gemini_api_key: str = ""
     openai_api_key: str = ""

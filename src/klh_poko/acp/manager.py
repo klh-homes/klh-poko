@@ -2,9 +2,12 @@
 
 Key invariants:
 - One ACP session per concurrent delegated job (clean cancellation + per-task model/effort).
+- Jobs are reserved before subprocess spawn so cancellation during spawn stops cleanly.
+- Stderr is continuously drained into a bounded ring buffer and stdout uses an explicit
+  4 MiB record limit so noisy or large CLI responses never deadlock.
 - Dynamic ``configOptions`` discovery after ``session/new``: set ``model`` first,
   re-read returned choices, then set effort (``thought_level`` / ``reasoning_effort`` /
-  ``effort``) and verify the effective value.
+  ``effort``) and strictly verify readback for explicit overrides.
 - Unattended ``session/request_permission`` calls resolve via a bounded auto-deny path
   so background voice jobs never hang silently.
 """
@@ -15,6 +18,7 @@ import asyncio
 import contextlib
 import json
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +28,8 @@ from klh_poko.config import McpServerEntry
 
 EFFORT_OPTION_IDS = ("thought_level", "reasoning_effort", "effort")
 MODEL_OPTION_IDS = ("model",)
+DEFAULT_MAX_LINE_BYTES = 4 * 1024 * 1024  # 4 MiB explicit NDJSON record limit
+STDERR_RING_LINES = 50
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +155,7 @@ class AcpSession:
         self._proc = process
         self._stdin = process.stdin
         self._stdout = process.stdout
+        self._stderr = process.stderr
         self._permission_timeout_seconds = permission_timeout_seconds
         self._client_name = client_name
         self._client_version = client_version
@@ -157,8 +164,10 @@ class AcpSession:
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._chunks: list[str] = []
         self._permission_denials: list[str] = []
+        self._stderr_tail: deque[str] = deque(maxlen=STDERR_RING_LINES)
         self._on_chunk: Callable[[str], None] | None = None
         self._reader_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
         self._cancelled = False
 
         self.session_id: str | None = None
@@ -166,12 +175,17 @@ class AcpSession:
         self.effective_model: str | None = None
         self.effective_effort: str | None = None
 
+    @property
+    def stderr_tail(self) -> list[str]:
+        return list(self._stderr_tail)
+
     @classmethod
     async def spawn(
         cls,
         spec: SpawnSpec,
         *,
         permission_timeout_seconds: float = 5.0,
+        max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
     ) -> AcpSession:
         proc = await asyncio.create_subprocess_exec(
             *spec.command,
@@ -180,12 +194,15 @@ class AcpSession:
             stderr=asyncio.subprocess.PIPE,
             cwd=str(spec.cwd),
             env=spec.env,
+            limit=max_line_bytes,
         )
         session = cls(
             process=proc,
             permission_timeout_seconds=permission_timeout_seconds,
         )
         session._reader_task = asyncio.create_task(session._read_loop())
+        if proc.stderr is not None:
+            session._stderr_task = asyncio.create_task(session._drain_stderr())
         return session
 
     async def initialize_and_open(
@@ -224,19 +241,27 @@ class AcpSession:
                 preferred_ids=MODEL_OPTION_IDS,
                 categories=("model",),
             )
-            if model_opt is not None:
-                if model_opt.values and model not in model_opt.values:
-                    raise ValueError(
-                        f"Requested model '{model}' not in advertised choices: {model_opt.values}"
-                    )
-                resp = await self.set_config_option(model_opt.id, model)
-                self.config_options = parse_config_options(resp.get("configOptions"))
-                verified = find_config_option(
-                    self.config_options,
-                    preferred_ids=(model_opt.id,),
-                    categories=("model",),
+            if model_opt is None:
+                raise ValueError(
+                    f"ACP session did not advertise a model option for requested model '{model}'"
                 )
-                self.effective_model = verified.current_value if verified else model
+            if model_opt.values and model not in model_opt.values:
+                raise ValueError(
+                    f"Requested model '{model}' not in advertised choices: {model_opt.values}"
+                )
+            resp = await self.set_config_option(model_opt.id, model)
+            self.config_options = parse_config_options(resp.get("configOptions"))
+            verified = find_config_option(
+                self.config_options,
+                preferred_ids=(model_opt.id,),
+                categories=("model",),
+            )
+            if verified is None or verified.current_value != model:
+                actual = verified.current_value if verified is not None else None
+                raise RuntimeError(
+                    f"ACP failed to confirm requested model '{model}' (effective={actual!r})"
+                )
+            self.effective_model = verified.current_value
 
         if effort is not None:
             effort_opt = find_config_option(
@@ -244,22 +269,30 @@ class AcpSession:
                 preferred_ids=EFFORT_OPTION_IDS,
                 categories=("thought_level", "reasoning_effort", "effort"),
             )
-            if effort_opt is not None:
-                if effort_opt.values and effort not in effort_opt.values:
-                    raise ValueError(
-                        f"Requested effort '{effort}' not in advertised choices: "
-                        f"{effort_opt.values}"
-                    )
-                resp = await self.set_config_option(effort_opt.id, effort)
-                self.config_options = parse_config_options(resp.get("configOptions"))
-                verified = find_config_option(
-                    self.config_options,
-                    preferred_ids=(effort_opt.id,),
-                    categories=("thought_level", "reasoning_effort", "effort"),
+            if effort_opt is None:
+                raise ValueError(
+                    f"ACP session did not advertise an effort option for requested effort "
+                    f"'{effort}'"
                 )
-                self.effective_effort = verified.current_value if verified else effort
+            if effort_opt.values and effort not in effort_opt.values:
+                raise ValueError(
+                    f"Requested effort '{effort}' not in advertised choices: {effort_opt.values}"
+                )
+            resp = await self.set_config_option(effort_opt.id, effort)
+            self.config_options = parse_config_options(resp.get("configOptions"))
+            verified = find_config_option(
+                self.config_options,
+                preferred_ids=(effort_opt.id,),
+                categories=("thought_level", "reasoning_effort", "effort"),
+            )
+            if verified is None or verified.current_value != effort:
+                actual = verified.current_value if verified is not None else None
+                raise RuntimeError(
+                    f"ACP failed to confirm requested effort '{effort}' (effective={actual!r})"
+                )
+            self.effective_effort = verified.current_value
 
-        # Record current advertised values if caller left defaults untouched.
+        # Record current advertised defaults if caller left them untouched.
         if self.effective_model is None:
             opt = find_config_option(
                 self.config_options, preferred_ids=MODEL_OPTION_IDS, categories=("model",)
@@ -331,7 +364,8 @@ class AcpSession:
         self._cancelled = True
         if self.session_id is None:
             return
-        await self.notify("session/cancel", {"sessionId": self.session_id})
+        with contextlib.suppress(Exception):
+            await self.notify("session/cancel", {"sessionId": self.session_id})
 
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         req_id = self._next_id
@@ -366,17 +400,42 @@ class AcpSession:
             except TimeoutError:
                 self._proc.kill()
                 await self._proc.wait()
-        if self._reader_task is not None:
-            self._reader_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reader_task
+        for task in (self._reader_task, self._stderr_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
     async def _write_json(self, payload: dict[str, Any]) -> None:
         line = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
         self._stdin.write(line)
         await self._stdin.drain()
 
+    async def _drain_stderr(self) -> None:
+        if self._stderr is None:
+            return
+        try:
+            while True:
+                chunk = await self._stderr.read(4096)
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", errors="replace")
+                for line in text.splitlines():
+                    if line:
+                        self._stderr_tail.append(line[:500])
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+
+    def _fail_pending(self, err: Exception) -> None:
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(err)
+        self._pending.clear()
+
     async def _read_loop(self) -> None:
+        read_error: Exception | None = None
         try:
             while True:
                 raw = await self._stdout.readline()
@@ -391,16 +450,25 @@ class AcpSession:
                     continue
                 if isinstance(msg, dict):
                     await self._handle_message(msg)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            read_error = RuntimeError(f"ACP stdout reader failed: {exc}")
         finally:
-            code = await self._proc.wait()
-            err = RuntimeError(f"ACP subprocess exited unexpectedly (code={code})")
-            for fut in self._pending.values():
-                if not fut.done():
-                    fut.set_exception(err)
-            self._pending.clear()
+            # Fail waiting requests immediately BEFORE waiting for child exit so a
+            # wedged subprocess or oversized stdout line never deadlocks callers.
+            if read_error is not None:
+                self._fail_pending(read_error)
+            else:
+                code = self._proc.returncode
+                if code is None:
+                    with contextlib.suppress(TimeoutError):
+                        code = await asyncio.wait_for(self._proc.wait(), timeout=0.5)
+                self._fail_pending(
+                    RuntimeError(f"ACP subprocess exited unexpectedly (code={code})")
+                )
 
     async def _handle_message(self, msg: dict[str, Any]) -> None:
-        # Response to one of our outbound requests
         if "id" in msg and "method" not in msg:
             req_id = msg["id"]
             fut = self._pending.pop(req_id, None)
@@ -420,7 +488,6 @@ class AcpSession:
         method = msg.get("method")
         params = msg.get("params") or {}
 
-        # Inbound notification: session/update
         if method == "session/update" and isinstance(params, dict):
             update = params.get("update") or {}
             if isinstance(update, dict):
@@ -437,7 +504,6 @@ class AcpSession:
                     self.config_options = parse_config_options(update.get("configOptions"))
             return
 
-        # Inbound request: session/request_permission (bounded unattended auto-deny)
         if method == "session/request_permission" and "id" in msg:
             req_id = msg["id"]
             tool_call = params.get("toolCall") if isinstance(params, dict) else {}
@@ -476,16 +542,20 @@ class AcpBrainManager:
         workspace_dir: Path,
         mcp_servers: dict[str, McpServerEntry],
         permission_timeout_seconds: float = 5.0,
+        max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
     ) -> None:
         self._launchers = launchers
         self._workspace_dir = workspace_dir
         self._mcp_servers = mcp_servers
         self._permission_timeout_seconds = permission_timeout_seconds
+        self._max_line_bytes = max_line_bytes
+        self._reserved_jobs: set[str] = set()
+        self._pre_cancelled_jobs: set[str] = set()
         self._active_sessions: dict[str, AcpSession] = {}
 
     @property
     def active_job_ids(self) -> list[str]:
-        return list(self._active_sessions.keys())
+        return list(self._reserved_jobs | set(self._active_sessions.keys()))
 
     async def run_job(
         self,
@@ -501,31 +571,49 @@ class AcpBrainManager:
         if launcher is None:
             raise KeyError(f"Unknown ACP adapter: {adapter}")
 
-        spec = launcher.build_spawn_spec(
-            workspace_dir=self._workspace_dir,
-            mcp_servers=self._mcp_servers,
-        )
-        translated_mcp = launcher.translate_mcp_servers(self._mcp_servers)
-        session = await AcpSession.spawn(
-            spec,
-            permission_timeout_seconds=self._permission_timeout_seconds,
-        )
-        self._active_sessions[job_id] = session
+        # Reserve job_id BEFORE spawning so cancel_job() racing spawn() is never missed.
+        self._reserved_jobs.add(job_id)
+        session: AcpSession | None = None
         try:
+            spec = launcher.build_spawn_spec(
+                workspace_dir=self._workspace_dir,
+                mcp_servers=self._mcp_servers,
+            )
+            translated_mcp = launcher.translate_mcp_servers(self._mcp_servers)
+            session = await AcpSession.spawn(
+                spec,
+                permission_timeout_seconds=self._permission_timeout_seconds,
+                max_line_bytes=self._max_line_bytes,
+            )
+            if job_id in self._pre_cancelled_jobs:
+                return AcpSessionResult(text="", stop_reason="cancelled")
+
+            self._active_sessions[job_id] = session
             await session.initialize_and_open(
                 cwd=self._workspace_dir,
                 mcp_servers=translated_mcp,
                 model=model,
                 effort=effort,
             )
+            if job_id in self._pre_cancelled_jobs:
+                return AcpSessionResult(
+                    text="",
+                    stop_reason="cancelled",
+                    effective_model=session.effective_model,
+                    effective_effort=session.effective_effort,
+                )
             return await session.prompt(prompt, on_chunk=on_chunk)
         finally:
+            self._reserved_jobs.discard(job_id)
+            self._pre_cancelled_jobs.discard(job_id)
             self._active_sessions.pop(job_id, None)
-            await session.close()
+            if session is not None:
+                await session.close()
 
     async def cancel_job(self, job_id: str) -> str | None:
+        if job_id in self._reserved_jobs:
+            self._pre_cancelled_jobs.add(job_id)
         session = self._active_sessions.get(job_id)
-        if session is None:
-            return None
-        await session.cancel()
+        if session is not None:
+            await session.cancel()
         return None

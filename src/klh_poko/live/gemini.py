@@ -148,7 +148,16 @@ def translate_gemini_server_message(msg: Any) -> list[LiveEvent]:
                     if isinstance(data, bytes):
                         events.append(AudioDeltaEvent(pcm24k=data))
 
-        if getattr(server_content, "turn_complete", False):
+        interaction_status = getattr(server_content, "interaction_status", None)
+        status_value = (
+            str(getattr(interaction_status, "value", interaction_status))
+            if interaction_status is not None
+            else None
+        )
+        if status_value is not None and status_value != "INTERACTION_STATUS_UNSPECIFIED":
+            if status_value == "IDLE":
+                events.append(ModelIdleEvent())
+        elif getattr(server_content, "turn_complete", False):
             events.append(ModelIdleEvent())
 
     return events
@@ -219,9 +228,16 @@ class GeminiLiveAdapter(LiveVoiceAdapter):
         if self._session is None:
             raise RuntimeError("GeminiLiveAdapter is not connected")
         try:
-            async for msg in self._session.receive():
-                for event in translate_gemini_server_message(msg):
-                    yield event
+            # google-genai's AsyncSession.receive() exits after each completed
+            # interaction boundary; keep re-entering until the stream truly ends.
+            while self._session is not None:
+                got_any = False
+                async for msg in self._session.receive():
+                    got_any = True
+                    for event in translate_gemini_server_message(msg):
+                        yield event
+                if not got_any:
+                    break
         except asyncio.CancelledError:
             raise
         except Exception as exc:

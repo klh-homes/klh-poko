@@ -62,20 +62,20 @@ class TaskLedger:
 
     def __init__(self) -> None:
         self._tasks: dict[tuple[str, str], TaskRecord] = {}
-        self._by_call_id: dict[str, tuple[str, str]] = {}
+        self._by_call_id: dict[tuple[str, str], tuple[str, str]] = {}
 
     def register(self, record: TaskRecord) -> TaskRecord:
         key = (record.conversation_id, record.task_id)
         self._tasks[key] = record
         if record.provider_call_id is not None:
-            self._by_call_id[record.provider_call_id] = key
+            self._by_call_id[(record.conversation_id, record.provider_call_id)] = key
         return record
 
     def get(self, conversation_id: str, task_id: str) -> TaskRecord | None:
         return self._tasks.get((conversation_id, task_id))
 
-    def get_by_call_id(self, provider_call_id: str) -> TaskRecord | None:
-        key = self._by_call_id.get(provider_call_id)
+    def get_by_call_id(self, conversation_id: str, provider_call_id: str) -> TaskRecord | None:
+        key = self._by_call_id.get((conversation_id, provider_call_id))
         return self._tasks.get(key) if key is not None else None
 
     def list_for_conversation(self, conversation_id: str) -> list[TaskRecord]:
@@ -176,6 +176,7 @@ class TaskLedger:
                 record.provider_call_id is not None
                 and record.provider_call_id not in surviving_call_ids
             ):
+                self._by_call_id.pop((conversation_id, record.provider_call_id), None)
                 record.needs_fresh_context_delivery = True
                 record.provider_call_id = None
                 record.updated_at = now

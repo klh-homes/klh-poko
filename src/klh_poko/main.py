@@ -21,7 +21,7 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from klh_poko import __version__
 from klh_poko.audio.protocol import (
@@ -31,17 +31,37 @@ from klh_poko.audio.protocol import (
     HelloMessage,
     PlaybackAckMessage,
     RuntimeOverrideMessage,
+    SleepRequestMessage,
     StateEvent,
     TaskLedgerEvent,
     TranscriptEvent,
-    decode_audio_frame,
+    WakeDetectedMessage,
+    decode_client_audio_frame,
 )
 from klh_poko.config import LoadedPersona, ServerSettings, build_workspace_view, load_persona
 from klh_poko.conversation.coordinator import ConversationCoordinator
 from klh_poko.conversation.ledger import CallerRole, TaskLedger, TaskRecord
 
 SESSION_COOKIE_NAME = "poko_session"
-WEB_DIR = Path(__file__).resolve().parents[2] / "web"
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+WS_CLOSE_PROTOCOL_ERROR = 4400
+WS_CLOSE_UNAUTHORIZED = 4401
+
+
+def resolve_web_dir(configured: Path | None = None) -> Path | None:
+    """Locate static Web Console assets in editable dev checkouts and installed wheels."""
+    candidates: list[Path] = []
+    if configured is not None:
+        candidates.append(configured)
+    # 1. Packaged inside the installed wheel (`klh_poko/web`)
+    candidates.append(Path(__file__).resolve().parent / "web")
+    # 2. Editable repo checkout (`<repo>/web`)
+    candidates.append(Path(__file__).resolve().parents[2] / "web")
+
+    for candidate in candidates:
+        if candidate.is_dir() and (candidate / "index.html").is_file():
+            return candidate
+    return None
 
 
 class LoginRequest(BaseModel):
@@ -94,8 +114,15 @@ def create_app(
     persona: LoadedPersona | None = None,
 ) -> FastAPI:
     cfg = settings or ServerSettings()
+    if cfg.poko_insecure_dev_mode and cfg.poko_host not in LOOPBACK_HOSTS:
+        raise ValueError(
+            "POKO_INSECURE_DEV_MODE may only be enabled when POKO_HOST is loopback "
+            f"(127.0.0.1 / localhost / ::1), got {cfg.poko_host!r}"
+        )
+
     loaded_persona = persona or load_persona(cfg.poko_persona_dir)
     workspace_dir = build_workspace_view(loaded_persona, cfg.resolved_workspace_dir)
+    web_dir = resolve_web_dir(cfg.poko_web_dir)
 
     app = FastAPI(title="klh-poko", version=__version__)
     owner_sessions: set[str] = set()
@@ -104,16 +131,15 @@ def create_app(
     app.state.settings = cfg
     app.state.persona = loaded_persona
     app.state.workspace_dir = workspace_dir
+    app.state.web_dir = web_dir
     app.state.ledger = ledger
 
     def resolve_role(
         *,
         session_cookie: str | None,
         auth_header: str | None,
-        query_token: str | None = None,
     ) -> CallerRole | None:
-        # Local dev convenience when no tokens are configured at all.
-        if not cfg.poko_owner_token and not cfg.poko_satellite_token:
+        if cfg.poko_insecure_dev_mode:
             return "owner"
 
         if session_cookie and session_cookie in owner_sessions:
@@ -122,11 +148,10 @@ def create_app(
         bearer = ""
         if auth_header and auth_header.lower().startswith("bearer "):
             bearer = auth_header[7:].strip()
-        candidate = bearer or (query_token or "")
 
-        if _constant_time_eq(candidate, cfg.poko_owner_token):
+        if _constant_time_eq(bearer, cfg.poko_owner_token):
             return "owner"
-        if _constant_time_eq(candidate, cfg.poko_satellite_token):
+        if _constant_time_eq(bearer, cfg.poko_satellite_token):
             return "guest"
         return None
 
@@ -141,12 +166,19 @@ def create_app(
             "live_model": loaded_persona.config.live.model,
             "brain_adapter": loaded_persona.config.brain.default_adapter,
             "brain_model": loaded_persona.config.brain.default_model,
+            "console_mounted": web_dir is not None,
         }
 
     @app.post("/api/login")
     async def login(body: LoginRequest, response: Response, request: Request) -> dict[str, Any]:
-        if cfg.poko_owner_token and not _constant_time_eq(body.token, cfg.poko_owner_token):
+        if not cfg.poko_owner_token:
+            raise HTTPException(
+                status_code=503,
+                detail="Owner login disabled: POKO_OWNER_TOKEN is not configured",
+            )
+        if not _constant_time_eq(body.token, cfg.poko_owner_token):
             raise HTTPException(status_code=401, detail="Invalid owner token")
+
         session_id = secrets.token_urlsafe(32)
         owner_sessions.add(session_id)
         is_https = (
@@ -184,10 +216,9 @@ def create_app(
         role = resolve_role(
             session_cookie=ws.cookies.get(SESSION_COOKIE_NAME),
             auth_header=ws.headers.get("authorization"),
-            query_token=ws.query_params.get("token"),
         )
         if role is None:
-            await ws.close(code=4401, reason="Unauthorized")
+            await ws.close(code=WS_CLOSE_UNAUTHORIZED, reason="Unauthorized")
             return
 
         await ws.accept()
@@ -209,8 +240,11 @@ def create_app(
                 if msg["type"] == "websocket.disconnect":
                     break
                 if msg.get("bytes") is not None:
-                    # Validate framing; Phase 1 wires this directly into LiveVoiceAdapter.
-                    frame = decode_audio_frame(msg["bytes"])
+                    try:
+                        frame = decode_client_audio_frame(msg["bytes"])
+                    except ValueError as exc:
+                        await ws.close(code=WS_CLOSE_PROTOCOL_ERROR, reason=str(exc))
+                        return
                     if (
                         frame.stream_epoch == coordinator.stream_epoch
                         and not coordinator.mic_active
@@ -220,44 +254,55 @@ def create_app(
 
                 raw_text = msg.get("text")
                 if not raw_text:
-                    continue
-                payload = json.loads(raw_text)
-                msg_type = payload.get("type")
+                    await ws.close(code=WS_CLOSE_PROTOCOL_ERROR, reason="Empty text frame")
+                    return
+                try:
+                    payload = json.loads(raw_text)
+                    if not isinstance(payload, dict):
+                        raise ValueError("Control frame must be a JSON object")
+                    msg_type = payload.get("type")
 
-                if msg_type == "hello":
-                    HelloMessage.model_validate(payload)
-                    await coordinator.wake()
-                elif msg_type == "wake_detected":
-                    await coordinator.wake()
-                elif msg_type == "barge_in":
-                    bi = BargeInMessage.model_validate(payload)
-                    await coordinator.handle_barge_in(played_sample_pos=bi.played_sample_pos)
-                elif msg_type == "playback_ack":
-                    ack = PlaybackAckMessage.model_validate(payload)
-                    await coordinator.handle_playback_ack(
-                        stream_epoch=ack.stream_epoch,
-                        played_sample_pos=ack.played_sample_pos,
-                        playback_active=ack.playback_active,
-                    )
-                elif msg_type == "cancel_task":
-                    ct = CancelTaskMessage.model_validate(payload)
-                    await coordinator.cancel_task(ct.task_id)
-                elif msg_type == "sleep":
-                    await coordinator.sleep()
-                elif msg_type == "runtime_override":
-                    ov = RuntimeOverrideMessage.model_validate(payload)
-                    if ov.simulated_role is not None and role == "owner":
-                        coordinator.caller_role = ov.simulated_role
-                        await sink.emit_state(coordinator.snapshot_state())
+                    if msg_type == "hello":
+                        HelloMessage.model_validate(payload)
+                        await coordinator.wake()
+                    elif msg_type == "wake_detected":
+                        WakeDetectedMessage.model_validate(payload)
+                        await coordinator.wake()
+                    elif msg_type == "barge_in":
+                        bi = BargeInMessage.model_validate(payload)
+                        await coordinator.handle_barge_in(played_sample_pos=bi.played_sample_pos)
+                    elif msg_type == "playback_ack":
+                        ack = PlaybackAckMessage.model_validate(payload)
+                        await coordinator.handle_playback_ack(
+                            stream_epoch=ack.stream_epoch,
+                            played_sample_pos=ack.played_sample_pos,
+                            playback_active=ack.playback_active,
+                        )
+                    elif msg_type == "cancel_task":
+                        ct = CancelTaskMessage.model_validate(payload)
+                        await coordinator.cancel_task(ct.task_id)
+                    elif msg_type == "sleep":
+                        SleepRequestMessage.model_validate(payload)
+                        await coordinator.sleep()
+                    elif msg_type == "runtime_override":
+                        ov = RuntimeOverrideMessage.model_validate(payload)
+                        if ov.simulated_role is not None and role == "owner":
+                            coordinator.caller_role = ov.simulated_role
+                            await sink.emit_state(coordinator.snapshot_state())
+                    else:
+                        raise ValueError(f"Unsupported control message type: {msg_type!r}")
+                except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+                    await ws.close(code=WS_CLOSE_PROTOCOL_ERROR, reason=str(exc)[:120])
+                    return
         except WebSocketDisconnect:
             pass
 
-    if WEB_DIR.is_dir():
-        app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+    if web_dir is not None:
+        app.mount("/static", StaticFiles(directory=str(web_dir)), name="static")
 
         @app.get("/")
         async def console_index() -> FileResponse:
-            return FileResponse(WEB_DIR / "index.html")
+            return FileResponse(web_dir / "index.html")
 
     return app
 

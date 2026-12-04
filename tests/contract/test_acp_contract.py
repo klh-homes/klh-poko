@@ -11,16 +11,17 @@ import pytest
 
 from klh_poko.acp.agy import AgyAcpLauncher
 from klh_poko.acp.codex import CodexAcpLauncher
-from klh_poko.acp.manager import AcpBrainManager, AcpLauncher, SpawnSpec
+from klh_poko.acp.manager import AcpBrainManager, AcpLauncher, AcpSession, SpawnSpec
 from klh_poko.config import McpServerEntry
 
 FAKE_AGENT_SCRIPT = Path(__file__).resolve().parents[1] / "fixtures" / "fake_acp_agent.py"
 
 
 class _FakeLauncher(AcpLauncher):
-    def __init__(self, adapter_id: str, effort_id: str) -> None:
+    def __init__(self, adapter_id: str, effort_id: str, behavior: str = "normal") -> None:
         self._id = adapter_id
         self._effort_id = effort_id
+        self._behavior = behavior
 
     @property
     def adapter_id(self) -> str:
@@ -33,7 +34,13 @@ class _FakeLauncher(AcpLauncher):
         mcp_servers: dict[str, McpServerEntry],
     ) -> SpawnSpec:
         return SpawnSpec(
-            command=[sys.executable, "-u", str(FAKE_AGENT_SCRIPT), self._effort_id],
+            command=[
+                sys.executable,
+                "-u",
+                str(FAKE_AGENT_SCRIPT),
+                self._effort_id,
+                self._behavior,
+            ],
             env={"PATH": ""},
             cwd=workspace_dir,
         )
@@ -89,6 +96,36 @@ async def test_acp_dynamic_config_discovery_model_then_effort(tmp_path: Path) ->
     assert res_codex.effective_effort == "medium"
 
 
+async def test_acp_strict_option_verification_rejects_missing_or_unconfirmed_overrides(
+    tmp_path: Path,
+) -> None:
+    mgr_none = AcpBrainManager(
+        launchers={"agy": _FakeLauncher("agy", "thought_level", behavior="no_options")},
+        workspace_dir=tmp_path,
+        mcp_servers={},
+    )
+    with pytest.raises(ValueError, match="did not advertise a model option"):
+        await mgr_none.run_job(
+            job_id="j-no-opt",
+            adapter="agy",
+            prompt="hello",
+            model="gemini-4-hydrogen",
+        )
+
+    mgr_ignore = AcpBrainManager(
+        launchers={"agy": _FakeLauncher("agy", "thought_level", behavior="ignore_set")},
+        workspace_dir=tmp_path,
+        mcp_servers={},
+    )
+    with pytest.raises(RuntimeError, match="failed to confirm requested model"):
+        await mgr_ignore.run_job(
+            job_id="j-unconfirmed",
+            adapter="agy",
+            prompt="hello",
+            model="gemini-4-hydrogen",
+        )
+
+
 async def test_acp_per_job_cancellation_preserves_other_concurrent_job(tmp_path: Path) -> None:
     mgr = AcpBrainManager(
         launchers={"agy": _FakeLauncher("agy", "thought_level")},
@@ -116,7 +153,6 @@ async def test_acp_per_job_cancellation_preserves_other_concurrent_job(tmp_path:
         )
     )
 
-    # Wait until both prompts are actively streaming mid-turn.
     await asyncio.wait_for(asyncio.gather(started_cancel.wait(), started_keep.wait()), timeout=5.0)
 
     await mgr.cancel_job("j-cancel")
@@ -124,6 +160,63 @@ async def test_acp_per_job_cancellation_preserves_other_concurrent_job(tmp_path:
     assert res_cancel.stop_reason == "cancelled"
     assert res_keep.stop_reason == "end_turn"
     assert "done" in res_keep.text
+
+
+async def test_acp_cancellation_during_spawn_aborts_before_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr = AcpBrainManager(
+        launchers={"agy": _FakeLauncher("agy", "thought_level")},
+        workspace_dir=tmp_path,
+        mcp_servers={},
+    )
+
+    spawn_entered = asyncio.Event()
+    release_spawn = asyncio.Event()
+    real_spawn = AcpSession.spawn
+
+    async def slow_spawn(spec: SpawnSpec, **kwargs: Any) -> AcpSession:
+        spawn_entered.set()
+        await release_spawn.wait()
+        return await real_spawn(spec, **kwargs)
+
+    monkeypatch.setattr(
+        AcpSession, "spawn", classmethod(lambda cls, spec, **kw: slow_spawn(spec, **kw))
+    )
+
+    job_task = asyncio.create_task(
+        mgr.run_job(job_id="j-race", adapter="agy", prompt="should never execute")
+    )
+    await asyncio.wait_for(spawn_entered.wait(), timeout=2.0)
+
+    # Cancel while subprocess is still spawning.
+    await mgr.cancel_job("j-race")
+    release_spawn.set()
+
+    res = await asyncio.wait_for(job_task, timeout=5.0)
+    assert res.stop_reason == "cancelled"
+    assert res.text == ""
+    assert mgr.active_job_ids == []
+
+
+async def test_acp_noisy_stderr_and_large_stdout_do_not_deadlock(tmp_path: Path) -> None:
+    mgr = AcpBrainManager(
+        launchers={"agy": _FakeLauncher("agy", "thought_level")},
+        workspace_dir=tmp_path,
+        mcp_servers={},
+    )
+    res_stderr = await asyncio.wait_for(
+        mgr.run_job(job_id="j-stderr", adapter="agy", prompt="MODE:NOISY_STDERR"),
+        timeout=5.0,
+    )
+    assert res_stderr.text == "survived-noisy-stderr"
+
+    res_large = await asyncio.wait_for(
+        mgr.run_job(job_id="j-large", adapter="agy", prompt="MODE:LARGE_STDOUT"),
+        timeout=5.0,
+    )
+    assert len(res_large.text) == 131_072
 
 
 async def test_acp_unattended_permission_request_auto_denies_cleanly(tmp_path: Path) -> None:

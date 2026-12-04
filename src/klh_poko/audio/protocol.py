@@ -59,6 +59,8 @@ def decode_audio_frame(data: bytes) -> AudioFrame:
     if len(data) < HEADER_SIZE:
         raise ValueError(f"Audio frame too short: {len(data)} < {HEADER_SIZE}")
     kind, stream_epoch, seq, sample_pos = FRAME_HEADER_STRUCT.unpack_from(data, 0)
+    if kind not in (FRAME_KIND_CLIENT_PCM16K, FRAME_KIND_SERVER_PCM24K):
+        raise ValueError(f"Unsupported frame kind: {kind}")
     pcm = data[HEADER_SIZE:]
     if len(pcm) % BYTES_PER_SAMPLE != 0:
         raise ValueError("PCM16 payload length must be even")
@@ -69,6 +71,21 @@ def decode_audio_frame(data: bytes) -> AudioFrame:
         sample_pos=sample_pos,
         pcm=pcm,
     )
+
+
+def decode_client_audio_frame(data: bytes) -> AudioFrame:
+    """Decode and strictly validate an inbound 20ms client microphone frame (16kHz PCM16)."""
+    frame = decode_audio_frame(data)
+    if frame.kind != FRAME_KIND_CLIENT_PCM16K:
+        raise ValueError(
+            f"Invalid inbound frame kind: expected {FRAME_KIND_CLIENT_PCM16K}, got {frame.kind}"
+        )
+    if len(frame.pcm) != INPUT_FRAME_BYTES:
+        raise ValueError(
+            f"Invalid inbound PCM frame size: expected {INPUT_FRAME_BYTES} bytes, "
+            f"got {len(frame.pcm)}"
+        )
+    return frame
 
 
 class EpochAudioFilter:

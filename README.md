@@ -37,6 +37,6 @@ uv run klh-poko
 ## Testing Layers
 
 - **L1 Unit (`tests/unit/`)**: Monotonic-clock state machine, Task Ledger, Sonos ducking leases, 20ms PCM framing, persona loader. `$0`, runs in CI.
-- **L2 Protocol Contract (`tests/contract/`)**: Loopback Fake Live WS + real fake ACP child process (NDJSON) testing barge-in flush, non-blocking delegation, `GoAway` reconnect reconciliation, dynamic `configOptions`, `session/cancel`, and bounded permission auto-deny. `$0`, runs in CI.
-- **L3 Audio Replay (`tests/audio/`)**: Synthetic PCM & golden WAV replay harness. `$0`.
-- **L4 Live Probe (`tests/live/`)**: Opt-in real runtime verification (`uv run pytest -m live -s`). Excluded from CI.
+- **L2 Protocol Contract (`tests/contract/`)**: Loopback WebSocket auth/framing + real fake ACP child process (NDJSON) testing barge-in flush, dynamic `configOptions`, `session/cancel`, bounded permission auto-deny, and subprocess I/O resilience. `$0`, runs in CI.
+- **L3 Audio Replay (`tests/audio/`, planned for Phase 1/3)**: Synthetic PCM and golden WAV replay harness. `$0`.
+- **L4 Live Probe (`tests/live/`)**: Opt-in real runtime verification (`uv run pytest -m live -o addopts="" -s`). Excluded by default and from CI.

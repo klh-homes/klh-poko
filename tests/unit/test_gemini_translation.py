@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from klh_poko.live.base import (
     AudioDeltaEvent,
+    DisconnectedEvent,
     GoAwayEvent,
     InterruptedEvent,
     LiveSessionConfig,
@@ -17,6 +18,7 @@ from klh_poko.live.base import (
     TranscriptDeltaEvent,
 )
 from klh_poko.live.gemini import (
+    GeminiLiveAdapter,
     build_gemini_live_connect_config,
     translate_gemini_server_message,
 )
@@ -86,4 +88,73 @@ def test_translate_gemini_server_messages() -> None:
         TranscriptDeltaEvent(role="assistant", text="hi there", final=False),
         AudioDeltaEvent(pcm24k=b"\x01\x02"),
         ModelIdleEvent(),
+    ]
+
+
+def test_interaction_status_overrides_turn_complete_for_model_idle() -> None:
+    from google.genai import types
+
+    in_progress = SimpleNamespace(
+        server_content=SimpleNamespace(
+            turn_complete=True,
+            interaction_status=types.InteractionStatus.IN_PROGRESS,
+        )
+    )
+    assert translate_gemini_server_message(in_progress) == []
+
+    idle = SimpleNamespace(
+        server_content=SimpleNamespace(
+            turn_complete=True,
+            interaction_status=types.InteractionStatus.IDLE,
+        )
+    )
+    assert translate_gemini_server_message(idle) == [ModelIdleEvent()]
+
+
+async def test_gemini_live_adapter_reads_multiple_turns_before_eof() -> None:
+    """google-genai AsyncSession.receive() exits per turn; adapter must keep reading."""
+    from google.genai import types
+
+    turns = [
+        [
+            SimpleNamespace(
+                server_content=SimpleNamespace(
+                    output_transcription=SimpleNamespace(text="turn 1", finished=True),
+                    turn_complete=True,
+                    interaction_status=types.InteractionStatus.IDLE,
+                )
+            )
+        ],
+        [
+            SimpleNamespace(
+                server_content=SimpleNamespace(
+                    output_transcription=SimpleNamespace(text="turn 2", finished=True),
+                    turn_complete=True,
+                    interaction_status=types.InteractionStatus.IDLE,
+                )
+            )
+        ],
+        [],  # True EOF on third receive() call
+    ]
+
+    class _FakeMultiTurnSession:
+        def __init__(self) -> None:
+            self._idx = 0
+
+        async def receive(self):
+            batch = turns[self._idx]
+            self._idx += 1
+            for item in batch:
+                yield item
+
+    adapter = GeminiLiveAdapter(api_key="test-key")
+    adapter._session = _FakeMultiTurnSession()
+
+    collected = [ev async for ev in adapter.events()]
+    assert collected == [
+        TranscriptDeltaEvent(role="assistant", text="turn 1", final=True),
+        ModelIdleEvent(),
+        TranscriptDeltaEvent(role="assistant", text="turn 2", final=True),
+        ModelIdleEvent(),
+        DisconnectedEvent(reason="eof"),
     ]

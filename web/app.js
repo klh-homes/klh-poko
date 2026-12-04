@@ -41,22 +41,38 @@ function logLine(role, text) {
 }
 
 function renderTasks(tasks) {
-  els.taskList.innerHTML = "";
+  els.taskList.replaceChildren();
   if (!tasks.length) {
-    els.taskList.innerHTML = '<p class="muted">No background tasks yet.</p>';
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "No background tasks yet.";
+    els.taskList.appendChild(empty);
     return;
   }
   for (const t of tasks) {
     const card = document.createElement("div");
     card.className = "task-card";
-    card.innerHTML = `
-      <header>
-        <strong>#${t.task_id} (${t.exec_status})</strong>
-        <span class="pill">${t.delivery_status}</span>
-      </header>
-      <div>${t.description}</div>
-      ${t.result_text ? `<div class="muted">${t.result_text}</div>` : ""}
-    `;
+
+    const header = document.createElement("header");
+    const title = document.createElement("strong");
+    title.textContent = `#${t.task_id} (${t.exec_status})`;
+    const statusPill = document.createElement("span");
+    statusPill.className = "pill";
+    statusPill.textContent = String(t.delivery_status ?? "");
+    header.append(title, statusPill);
+    card.appendChild(header);
+
+    const desc = document.createElement("div");
+    desc.textContent = String(t.description ?? "");
+    card.appendChild(desc);
+
+    if (t.result_text) {
+      const res = document.createElement("div");
+      res.className = "muted";
+      res.textContent = String(t.result_text);
+      card.appendChild(res);
+    }
+
     if (t.exec_status === "running") {
       const btn = document.createElement("button");
       btn.className = "btn secondary";
@@ -81,7 +97,9 @@ function encodeClientFrame(pcm16) {
   view.setUint32(1, streamEpoch, false);
   view.setUint32(5, outSeq++, false);
   view.setBigUint64(9, BigInt(captureSamplePos), false);
-  new Uint8Array(buf, HEADER_SIZE).set(new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength));
+  new Uint8Array(buf, HEADER_SIZE).set(
+    new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength)
+  );
   captureSamplePos += pcm16.length;
   return buf;
 }
@@ -136,7 +154,11 @@ function connectWs() {
         els.mEpoch.textContent = String(msg.stream_epoch);
         els.mPlayed.textContent = String(msg.played_sample_pos);
         els.mState.textContent = msg.awake
-          ? (msg.playback_active ? "speaking" : msg.mic_active ? "listening" : "awake/idle")
+          ? msg.playback_active
+            ? "speaking"
+            : msg.mic_active
+              ? "listening"
+              : "awake/idle"
           : "sleeping";
       } else if (msg.type === "flush") {
         const t0 = performance.now();
@@ -145,7 +167,7 @@ function connectWs() {
           workletNode.port.postMessage({ type: "flush", streamEpoch });
         }
         els.mFlush.textContent = (performance.now() - t0).toFixed(1);
-        logLine("system", `Flushed audio → epoch ${streamEpoch} (${msg.reason})`);
+        logLine("system", `Flushed audio -> epoch ${streamEpoch} (${msg.reason})`);
       } else if (msg.type === "transcript") {
         logLine(msg.role, msg.text);
       } else if (msg.type === "task_ledger") {
@@ -162,10 +184,12 @@ function connectWs() {
     for (let i = 0; i < frame.pcm16.length; i++) {
       floats[i] = frame.pcm16[i] / 0x8000;
     }
-    playedSamplePos += floats.length;
-    els.mPlayed.textContent = String(playedSamplePos);
     if (workletNode) {
-      workletNode.port.postMessage({ type: "audio", streamEpoch: frame.streamEpoch, samples: floats });
+      workletNode.port.postMessage({
+        type: "audio",
+        streamEpoch: frame.streamEpoch,
+        samples: floats,
+      });
     }
   };
 }
@@ -174,7 +198,8 @@ async function startMic() {
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     connectWs();
   }
-  audioCtx = new AudioContext({ sampleRate: 16000 });
+  // 24kHz matches server playback natively; worklet downsamples capture -> 16kHz.
+  audioCtx = new AudioContext({ sampleRate: 24000 });
   await audioCtx.audioWorklet.addModule("/static/worklet.js");
   mediaStream = await navigator.mediaDevices.getUserMedia({
     audio: {
@@ -187,6 +212,17 @@ async function startMic() {
   const src = audioCtx.createMediaStreamSource(mediaStream);
   workletNode = new AudioWorkletNode(audioCtx, "poko-audio-processor");
   workletNode.port.onmessage = (ev) => {
+    if (ev.data.type === "playback_ack") {
+      playedSamplePos = ev.data.playedSamplePos;
+      els.mPlayed.textContent = String(playedSamplePos);
+      sendJson({
+        type: "playback_ack",
+        stream_epoch: ev.data.streamEpoch,
+        played_sample_pos: ev.data.playedSamplePos,
+        playback_active: ev.data.playbackActive,
+      });
+      return;
+    }
     if (ev.data.type !== "capture" || !ws || ws.readyState !== WebSocket.OPEN) return;
     const incoming = floatToInt16(ev.data.samples);
     const merged = new Int16Array(captureCarry.length + incoming.length);
@@ -236,7 +272,8 @@ els.interruptBtn.onclick = () => {
 };
 
 els.sleepBtn.onclick = () => sendJson({ type: "sleep" });
-els.simRole.onchange = () => sendJson({ type: "runtime_override", simulated_role: els.simRole.value });
+els.simRole.onchange = () =>
+  sendJson({ type: "runtime_override", simulated_role: els.simRole.value });
 els.loginBtn.onclick = () => els.loginDialog.showModal();
 els.cancelLoginBtn.onclick = () => els.loginDialog.close();
 
@@ -252,7 +289,7 @@ els.loginForm.onsubmit = async (ev) => {
     logLine("system", "Authenticated as owner");
     connectWs();
   } else {
-    logLine("system", "Login failed (401)");
+    logLine("system", `Login failed (${resp.status})`);
   }
 };
 

@@ -14,6 +14,7 @@ from klh_poko.audio.protocol import (
     EpochAudioFilter,
     PcmAggregator,
     decode_audio_frame,
+    decode_client_audio_frame,
     encode_audio_frame,
 )
 
@@ -31,5 +32,6 @@ __all__ = [
     "EpochAudioFilter",
     "PcmAggregator",
     "decode_audio_frame",
+    "decode_client_audio_frame",
     "encode_audio_frame",
 ]

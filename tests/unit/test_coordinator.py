@@ -188,3 +188,81 @@ async def test_guest_role_cannot_delegate_when_disabled() -> None:
     await coord.wake()
     with pytest.raises(PermissionError, match="guest"):
         coord.register_task(task_id="t1", description="Personal memory lookup")
+
+
+async def test_cancel_suppresses_completion_interleaving_during_cancel_io() -> None:
+    """Completion arriving while cancel_brain_job awaits I/O MUST NOT deliver."""
+    import asyncio
+
+    clock = FakeClock()
+    sink = FakeSink()
+    cancel_entered = asyncio.Event()
+    release_cancel = asyncio.Event()
+
+    async def slow_cancel(task_id: str) -> str | None:
+        sink.cancelled_jobs.append(task_id)
+        cancel_entered.set()
+        await release_cancel.wait()
+        return "stopped cleanly"
+
+    sink.cancel_brain_job = slow_cancel  # type: ignore[method-assign]
+
+    coord = ConversationCoordinator(
+        conversation_id="c1",
+        caller_role="owner",
+        sink=sink,
+        clock=clock,
+    )
+    await coord.wake()
+    coord.register_task(task_id="t1", description="Long job", provider_call_id="call-1")
+
+    cancel_task = asyncio.create_task(coord.cancel_task("t1"))
+    await asyncio.wait_for(cancel_entered.wait(), timeout=2.0)
+
+    # Interleave completion while cancel_brain_job is still awaiting.
+    await coord.on_task_completed("t1", "late output during cancel")
+    assert sink.delivered == []
+
+    release_cancel.set()
+    rec = await cancel_task
+    assert rec is not None
+    assert rec.exec_status == "cancelled"
+    assert rec.delivery_status == "suppressed"
+    assert rec.side_effect_note == "stopped cleanly"
+    assert sink.delivered == []
+
+
+async def test_reconnect_detaches_old_call_id_and_sleep_clears_speaking_task() -> None:
+    clock = FakeClock()
+    sink = FakeSink()
+    coord = ConversationCoordinator(
+        conversation_id="c1",
+        caller_role="owner",
+        sink=sink,
+        clock=clock,
+    )
+    await coord.wake()
+    coord.register_task(task_id="t1", description="Detached job", provider_call_id="call-old")
+
+    # Reconnect drops call-old -> reverse index must be purged so late cancellation is ignored.
+    await coord.on_live_reconnected(surviving_call_ids=set())
+    late_cancelled = await coord.handle_provider_tool_cancellation(["call-old"])
+    assert late_cancelled == []
+    rec1 = coord.ledger.get("c1", "t1")
+    assert rec1 is not None and rec1.exec_status == "running"
+
+    # Complete t1 -> starts speaking report.
+    await coord.on_task_completed("t1", "Report 1")
+    assert sink.delivered == ["t1"]
+    assert rec1.delivery_status == "speaking"
+
+    # Sleep mid-report -> settles t1 and clears speaking ownership.
+    await coord.sleep()
+    assert rec1.delivery_status == "retained_in_console"
+
+    # Wake and complete a new task t2 -> MUST deliver immediately when idle!
+    await coord.wake()
+    coord.register_task(task_id="t2", description="Job 2", provider_call_id="call-2")
+    await coord.set_model_active(False)
+    await coord.on_task_completed("t2", "Report 2")
+    assert sink.delivered == ["t1", "t2"]
