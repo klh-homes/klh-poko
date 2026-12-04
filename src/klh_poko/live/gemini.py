@@ -202,7 +202,10 @@ class GeminiLiveAdapter(LiveVoiceAdapter):
         from google.genai import types
 
         self._config = config
-        client = genai.Client(api_key=self._api_key)
+        # BidiGenerateContent is served on v1beta. The SDK defaults to v1.
+        client = genai.Client(
+            api_key=self._api_key, http_options=types.HttpOptions(api_version="v1beta")
+        )
         connect_cfg = types.LiveConnectConfig.model_validate(
             build_gemini_live_connect_config(config)
         )

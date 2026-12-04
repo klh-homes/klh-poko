@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from klh_poko.live.base import (
     AudioDeltaEvent,
@@ -110,6 +111,19 @@ def test_interaction_status_overrides_turn_complete_for_model_idle() -> None:
         )
     )
     assert translate_gemini_server_message(idle) == [ModelIdleEvent()]
+
+
+async def test_live_adapter_connects_on_v1beta() -> None:
+    from google.genai import types
+
+    adapter = GeminiLiveAdapter(api_key="test-key")
+    config = LiveSessionConfig(model="gemini-4-live", voice="Aoede", system_instruction="Test.")
+    with patch("google.genai.Client") as client:
+        await adapter.connect(config)
+        client.assert_called_once_with(
+            api_key="test-key", http_options=types.HttpOptions(api_version="v1beta")
+        )
+        await adapter.close()
 
 
 async def test_gemini_live_adapter_reads_multiple_turns_before_eof() -> None:
