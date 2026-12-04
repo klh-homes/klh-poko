@@ -1,0 +1,190 @@
+"""L1 Unit tests for ConversationCoordinator with monotonic clock and fake sink."""
+
+from __future__ import annotations
+
+import pytest
+
+from klh_poko.audio.protocol import FlushCommand, StateEvent
+from klh_poko.conversation.coordinator import ConversationCoordinator
+from klh_poko.conversation.ledger import TaskRecord
+
+
+class FakeClock:
+    def __init__(self, start: float = 100.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class FakeSink:
+    def __init__(self) -> None:
+        self.flushes: list[FlushCommand] = []
+        self.delivered: list[str] = []
+        self.cancelled_jobs: list[str] = []
+        self.states: list[StateEvent] = []
+        self.reminders: list[list[str]] = []
+        self.side_effect_notes: dict[str, str] = {}
+
+    async def send_flush(self, cmd: FlushCommand) -> None:
+        self.flushes.append(cmd)
+
+    async def deliver_task_report(self, record: TaskRecord) -> None:
+        self.delivered.append(record.task_id)
+
+    async def cancel_brain_job(self, task_id: str) -> str | None:
+        self.cancelled_jobs.append(task_id)
+        return self.side_effect_notes.get(task_id)
+
+    async def emit_state(self, event: StateEvent) -> None:
+        self.states.append(event)
+
+    async def emit_wake_reminder(self, tasks: list[TaskRecord]) -> None:
+        self.reminders.append([t.task_id for t in tasks])
+
+
+async def test_idle_delivery_waits_for_speech_and_playback_completion() -> None:
+    clock = FakeClock()
+    sink = FakeSink()
+    coord = ConversationCoordinator(
+        conversation_id="c1",
+        caller_role="owner",
+        sink=sink,
+        clock=clock,
+    )
+    await coord.wake()
+    coord.register_task(task_id="t1", description="Check backups", provider_call_id="call-1")
+
+    # User is speaking a second command while task completes -> must NOT deliver yet.
+    await coord.set_mic_active(True)
+    await coord.on_task_completed("t1", "All backups healthy.")
+    assert sink.delivered == []
+
+    # User finishes speaking -> idle now -> delivers report immediately.
+    await coord.set_mic_active(False)
+    assert sink.delivered == ["t1"]
+    rec = coord.ledger.get("c1", "t1")
+    assert rec is not None
+    assert rec.delivery_status == "speaking"
+
+    # Playback completes -> marks task spoken with exact played samples.
+    await coord.set_model_active(False)
+    await coord.handle_playback_ack(
+        stream_epoch=coord.stream_epoch,
+        played_sample_pos=48_000,
+        playback_active=False,
+    )
+    assert rec.delivery_status == "spoken"
+    assert rec.played_samples == 48_000
+
+
+async def test_ordinary_barge_in_flushes_playback_and_preserves_running_job() -> None:
+    clock = FakeClock()
+    sink = FakeSink()
+    coord = ConversationCoordinator(
+        conversation_id="c1",
+        caller_role="owner",
+        sink=sink,
+        clock=clock,
+    )
+    await coord.wake()
+    coord.register_task(task_id="t-speak", description="Report A", provider_call_id="call-a")
+    coord.register_task(task_id="t-bg", description="Long job B", provider_call_id="call-b")
+
+    await coord.on_task_completed("t-speak", "Report A ready")
+    assert sink.delivered == ["t-speak"]
+
+    # User interrupts mid-report after 12,000 samples.
+    new_epoch = await coord.handle_barge_in(played_sample_pos=12_000)
+    assert new_epoch == 1
+    assert len(sink.flushes) == 1
+    assert sink.flushes[0].stream_epoch == 1
+    assert sink.cancelled_jobs == []  # Background job MUST survive ordinary barge-in!
+
+    rec_speak = coord.ledger.get("c1", "t-speak")
+    rec_bg = coord.ledger.get("c1", "t-bg")
+    assert rec_speak is not None and rec_speak.delivery_status == "partially_played"
+    assert rec_speak.played_samples == 12_000
+    assert rec_bg is not None and rec_bg.exec_status == "running"
+
+
+async def test_explicit_and_provider_cancellations_suppress_late_reports() -> None:
+    clock = FakeClock()
+    sink = FakeSink()
+    sink.side_effect_notes["t1"] = "Already turned off bedroom light before cancel"
+    coord = ConversationCoordinator(
+        conversation_id="c1",
+        caller_role="owner",
+        sink=sink,
+        clock=clock,
+    )
+    await coord.wake()
+    coord.register_task(task_id="t1", description="Job 1", provider_call_id="call-1")
+    coord.register_task(task_id="t2", description="Job 2", provider_call_id="call-2")
+
+    # Path 2: explicit cancel_task
+    cancelled = await coord.cancel_task("t1")
+    assert cancelled is not None
+    assert cancelled.exec_status == "cancelled"
+    assert cancelled.side_effect_note == "Already turned off bedroom light before cancel"
+    assert sink.cancelled_jobs == ["t1"]
+
+    # Late completion from t1 must be suppressed.
+    await coord.on_task_completed("t1", "late output")
+    assert sink.delivered == []
+
+    # Path 3: Gemini toolCallCancellation for call-2 only
+    prov_cancelled = await coord.handle_provider_tool_cancellation(["call-2", "unknown-id"])
+    assert [r.task_id for r in prov_cancelled] == ["t2"]
+    assert sink.cancelled_jobs == ["t1", "t2"]
+
+
+async def test_reconnect_reconciliation_and_sleep_wake_reminder() -> None:
+    clock = FakeClock()
+    sink = FakeSink()
+    coord = ConversationCoordinator(
+        conversation_id="c1",
+        caller_role="owner",
+        sink=sink,
+        idle_timeout_seconds=60.0,
+        clock=clock,
+    )
+    await coord.wake()
+    coord.register_task(task_id="t1", description="Analyze logs", provider_call_id="call-lost")
+
+    # Live reconnects with non-resumable GoAway -> old call ID vanished.
+    reconciled = await coord.on_live_reconnected(surviving_call_ids=set())
+    assert [r.task_id for r in reconciled] == ["t1"]
+    assert reconciled[0].needs_fresh_context_delivery is True
+    assert reconciled[0].provider_call_id is None
+
+    # Silence timeout triggers sleep BEFORE task completes.
+    clock.advance(61.0)
+    assert await coord.check_idle_timeout() is True
+    assert coord.awake is False
+
+    # Task finishes while sleeping -> retained in console, NOT spoken.
+    await coord.on_task_completed("t1", "Found 2 errors")
+    assert sink.delivered == []
+    rec = coord.ledger.get("c1", "t1")
+    assert rec is not None and rec.delivery_status == "retained_in_console"
+
+    # Next wake surfaces a short reminder.
+    retained = await coord.wake()
+    assert [r.task_id for r in retained] == ["t1"]
+    assert sink.reminders == [["t1"]]
+
+
+async def test_guest_role_cannot_delegate_when_disabled() -> None:
+    coord = ConversationCoordinator(
+        conversation_id="c-guest",
+        caller_role="guest",
+        sink=FakeSink(),
+        guest_can_delegate=False,
+    )
+    await coord.wake()
+    with pytest.raises(PermissionError, match="guest"):
+        coord.register_task(task_id="t1", description="Personal memory lookup")

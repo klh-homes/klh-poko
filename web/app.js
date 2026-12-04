@@ -1,0 +1,259 @@
+const HEADER_SIZE = 17;
+const FRAME_KIND_CLIENT_PCM16K = 1;
+const FRAME_KIND_SERVER_PCM24K = 2;
+
+const els = {
+  connDot: document.getElementById("connDot"),
+  rolePill: document.getElementById("rolePill"),
+  loginBtn: document.getElementById("loginBtn"),
+  sleepBtn: document.getElementById("sleepBtn"),
+  toggleMicBtn: document.getElementById("toggleMicBtn"),
+  interruptBtn: document.getElementById("interruptBtn"),
+  transcriptLog: document.getElementById("transcriptLog"),
+  taskList: document.getElementById("taskList"),
+  mEpoch: document.getElementById("mEpoch"),
+  mPlayed: document.getElementById("mPlayed"),
+  mFlush: document.getElementById("mFlush"),
+  mState: document.getElementById("mState"),
+  simRole: document.getElementById("simRole"),
+  loginDialog: document.getElementById("loginDialog"),
+  loginForm: document.getElementById("loginForm"),
+  tokenInput: document.getElementById("tokenInput"),
+  cancelLoginBtn: document.getElementById("cancelLoginBtn"),
+};
+
+let ws = null;
+let audioCtx = null;
+let workletNode = null;
+let mediaStream = null;
+let streamEpoch = 0;
+let outSeq = 0;
+let captureSamplePos = 0;
+let playedSamplePos = 0;
+let captureCarry = new Int16Array(0);
+
+function logLine(role, text) {
+  const div = document.createElement("div");
+  div.className = `log-item ${role}`;
+  div.textContent = `[${role}] ${text}`;
+  els.transcriptLog.appendChild(div);
+  els.transcriptLog.scrollTop = els.transcriptLog.scrollHeight;
+}
+
+function renderTasks(tasks) {
+  els.taskList.innerHTML = "";
+  if (!tasks.length) {
+    els.taskList.innerHTML = '<p class="muted">No background tasks yet.</p>';
+    return;
+  }
+  for (const t of tasks) {
+    const card = document.createElement("div");
+    card.className = "task-card";
+    card.innerHTML = `
+      <header>
+        <strong>#${t.task_id} (${t.exec_status})</strong>
+        <span class="pill">${t.delivery_status}</span>
+      </header>
+      <div>${t.description}</div>
+      ${t.result_text ? `<div class="muted">${t.result_text}</div>` : ""}
+    `;
+    if (t.exec_status === "running") {
+      const btn = document.createElement("button");
+      btn.className = "btn secondary";
+      btn.textContent = "Cancel";
+      btn.onclick = () => sendJson({ type: "cancel_task", task_id: t.task_id });
+      card.appendChild(btn);
+    }
+    els.taskList.appendChild(card);
+  }
+}
+
+function sendJson(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(obj));
+  }
+}
+
+function encodeClientFrame(pcm16) {
+  const buf = new ArrayBuffer(HEADER_SIZE + pcm16.byteLength);
+  const view = new DataView(buf);
+  view.setUint8(0, FRAME_KIND_CLIENT_PCM16K);
+  view.setUint32(1, streamEpoch, false);
+  view.setUint32(5, outSeq++, false);
+  view.setBigUint64(9, BigInt(captureSamplePos), false);
+  new Uint8Array(buf, HEADER_SIZE).set(new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength));
+  captureSamplePos += pcm16.length;
+  return buf;
+}
+
+function decodeServerFrame(arrayBuf) {
+  const view = new DataView(arrayBuf);
+  return {
+    kind: view.getUint8(0),
+    streamEpoch: view.getUint32(1, false),
+    seq: view.getUint32(5, false),
+    samplePos: Number(view.getBigUint64(9, false)),
+    pcm16: new Int16Array(arrayBuf.slice(HEADER_SIZE)),
+  };
+}
+
+function floatToInt16(float32) {
+  const out = new Int16Array(float32.length);
+  for (let i = 0; i < float32.length; i++) {
+    const s = Math.max(-1, Math.min(1, float32[i]));
+    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return out;
+}
+
+function connectWs() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  ws = new WebSocket(`${proto}//${location.host}/ws/audio`);
+  ws.binaryType = "arraybuffer";
+
+  ws.onopen = () => {
+    els.connDot.classList.add("connected");
+    els.sleepBtn.disabled = false;
+    els.interruptBtn.disabled = false;
+    logLine("system", "WebSocket connected");
+    sendJson({ type: "hello", satellite_id: "web-console", mode: "woke" });
+  };
+
+  ws.onclose = (ev) => {
+    els.connDot.classList.remove("connected");
+    els.rolePill.textContent = ev.code === 4401 ? "unauthorized" : "disconnected";
+    els.sleepBtn.disabled = true;
+    els.interruptBtn.disabled = true;
+    logLine("system", `WebSocket closed (${ev.code})`);
+  };
+
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === "string") {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "state") {
+        streamEpoch = msg.stream_epoch;
+        els.rolePill.textContent = msg.caller_role;
+        els.mEpoch.textContent = String(msg.stream_epoch);
+        els.mPlayed.textContent = String(msg.played_sample_pos);
+        els.mState.textContent = msg.awake
+          ? (msg.playback_active ? "speaking" : msg.mic_active ? "listening" : "awake/idle")
+          : "sleeping";
+      } else if (msg.type === "flush") {
+        const t0 = performance.now();
+        streamEpoch = msg.stream_epoch;
+        if (workletNode) {
+          workletNode.port.postMessage({ type: "flush", streamEpoch });
+        }
+        els.mFlush.textContent = (performance.now() - t0).toFixed(1);
+        logLine("system", `Flushed audio → epoch ${streamEpoch} (${msg.reason})`);
+      } else if (msg.type === "transcript") {
+        logLine(msg.role, msg.text);
+      } else if (msg.type === "task_ledger") {
+        renderTasks(msg.tasks || []);
+      }
+      return;
+    }
+
+    const frame = decodeServerFrame(ev.data);
+    if (frame.kind !== FRAME_KIND_SERVER_PCM24K || frame.streamEpoch !== streamEpoch) {
+      return;
+    }
+    const floats = new Float32Array(frame.pcm16.length);
+    for (let i = 0; i < frame.pcm16.length; i++) {
+      floats[i] = frame.pcm16[i] / 0x8000;
+    }
+    playedSamplePos += floats.length;
+    els.mPlayed.textContent = String(playedSamplePos);
+    if (workletNode) {
+      workletNode.port.postMessage({ type: "audio", streamEpoch: frame.streamEpoch, samples: floats });
+    }
+  };
+}
+
+async function startMic() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    connectWs();
+  }
+  audioCtx = new AudioContext({ sampleRate: 16000 });
+  await audioCtx.audioWorklet.addModule("/static/worklet.js");
+  mediaStream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      channelCount: 1,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
+  });
+  const src = audioCtx.createMediaStreamSource(mediaStream);
+  workletNode = new AudioWorkletNode(audioCtx, "poko-audio-processor");
+  workletNode.port.onmessage = (ev) => {
+    if (ev.data.type !== "capture" || !ws || ws.readyState !== WebSocket.OPEN) return;
+    const incoming = floatToInt16(ev.data.samples);
+    const merged = new Int16Array(captureCarry.length + incoming.length);
+    merged.set(captureCarry);
+    merged.set(incoming, captureCarry.length);
+    let offset = 0;
+    while (offset + 320 <= merged.length) {
+      ws.send(encodeClientFrame(merged.subarray(offset, offset + 320)));
+      offset += 320;
+    }
+    captureCarry = merged.slice(offset);
+  };
+  src.connect(workletNode);
+  workletNode.connect(audioCtx.destination);
+  els.toggleMicBtn.textContent = "Stop Mic";
+}
+
+async function stopMic() {
+  if (mediaStream) {
+    mediaStream.getTracks().forEach((t) => t.stop());
+    mediaStream = null;
+  }
+  if (audioCtx) {
+    await audioCtx.close();
+    audioCtx = null;
+    workletNode = null;
+  }
+  els.toggleMicBtn.textContent = "Start Mic";
+}
+
+els.toggleMicBtn.onclick = () => {
+  if (audioCtx) {
+    stopMic();
+  } else {
+    startMic().catch((e) => logLine("system", `Mic error: ${e.message}`));
+  }
+};
+
+els.interruptBtn.onclick = () => {
+  const t0 = performance.now();
+  streamEpoch += 1;
+  if (workletNode) {
+    workletNode.port.postMessage({ type: "flush", streamEpoch });
+  }
+  els.mFlush.textContent = (performance.now() - t0).toFixed(1);
+  sendJson({ type: "barge_in", played_sample_pos: playedSamplePos });
+};
+
+els.sleepBtn.onclick = () => sendJson({ type: "sleep" });
+els.simRole.onchange = () => sendJson({ type: "runtime_override", simulated_role: els.simRole.value });
+els.loginBtn.onclick = () => els.loginDialog.showModal();
+els.cancelLoginBtn.onclick = () => els.loginDialog.close();
+
+els.loginForm.onsubmit = async (ev) => {
+  ev.preventDefault();
+  const resp = await fetch("/api/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: els.tokenInput.value }),
+  });
+  if (resp.ok) {
+    els.loginDialog.close();
+    logLine("system", "Authenticated as owner");
+    connectWs();
+  } else {
+    logLine("system", "Login failed (401)");
+  }
+};
+
+connectWs();

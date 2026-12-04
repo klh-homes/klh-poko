@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "ha-mcp": {
+      "transport": "http",
+      "url": "${HA_MCP_URL}",
+      "headers": {
+        "Authorization": "Bearer ${HA_MCP_TOKEN}"
+      },
+      "enabled": false
+    },
+    "hindsight": {
+      "transport": "http",
+      "url": "${HINDSIGHT_MCP_URL}",
+      "enabled": false
+    }
+  }
+}

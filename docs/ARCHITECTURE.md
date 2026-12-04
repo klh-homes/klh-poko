@@ -1,0 +1,64 @@
+# klh-poko Architecture
+
+## Design Goals
+
+1. **Full-duplex, low-latency voice UX**: ~0.4s first-audio response via a Live speech-to-speech model (`gemini-4-live`, swappable to `gpt-live-1.1`), with instant local barge-in flush (<50ms client playout cutoff).
+2. **Non-blocking dual-brain delegation**: Continue talking while complex tasks execute asynchronously in an ACP slow brain (`agy acp` / `codex-acp`) with full MCP and skills access, reporting back when idle (`WHEN_IDLE`).
+3. **Hardware-decoupled transport**: A single LAN WebSocket (`/ws/audio`) serves the embedded browser Web Debug Console (Phase 1–3) and future public-area Pi / Mini PC hardware satellites (Phase 4) with identical framing.
+4. **Provider swappability without leaky abstractions**: Strict boundaries between `conversation`, `audio`, `live`, `acp`, and `home`.
+
+## Independent Lifetimes & Task Ledger
+
+Instead of a single linear state machine, `ConversationCoordinator` tracks three independent lifetimes:
+
+- **Microphone activity** (`mic_active`)
+- **Model generation** (`model_active`)
+- **Local client playback** (`playback_active`, plus `played_sample_pos` from client playback ACKs)
+
+Every delegated background job is recorded in `TaskLedger`, keyed by `(conversation_id, task_id)`, storing `provider_call_id`, `exec_status`, `delivery_status`, and `played_samples`.
+
+### Three Cancellation Paths
+
+1. **Ordinary barge-in / "stop"**: Immediately increments `stream_epoch`, sends `flush` so the client AudioWorklet drops buffered and TCP-queued old-epoch audio, marks any currently-speaking task report as `partially_played`, and **preserves** unrelated running ACP jobs.
+2. **Explicit task cancellation ("cancel that task")**: Sends ACP `session/cancel` to the owning ACP session (1 ACP session per concurrent job), resolves any pending permission request as cancelled, and marks the task `cancelled` / `suppressed`.
+3. **Provider `toolCallCancellation`**: Cancels only the listed `provider_call_id`s and suppresses late reports.
+
+### Reconnect & Sleep Continuity
+
+- On Gemini `GoAway` / reconnect, `resumable` may be `false` mid-turn or mid-tool-call. `TaskLedger.reconcile_reconnect()` checks which completed/undelivered tasks lost their original `provider_call_id` and schedules them for fresh-context delivery once idle—never blindly re-dispatching home actions with unknown side effects.
+- If a conversation sleeps before a background task completes, the result is retained in the Console Task Ledger (`retained_in_console`) and a short reminder is surfaced on the next wake.
+
+## 20ms LAN Audio Protocol (`/ws/audio`)
+
+Binary frames carry a 17-byte network-endian (`!BIIQ`) header followed by raw PCM16 little-endian mono samples:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | `uint8` | `1` = client→server (`16kHz`, 640 bytes/20ms), `2` = server→client (`24kHz`, 960 bytes/20ms) |
+| `stream_epoch` | `uint32` | Monotonic generation incremented on every flush/barge-in |
+| `seq` | `uint32` | Monotonic sequence number within epoch |
+| `sample_pos` | `uint64` | Cumulative sample offset for playback ACK and truncation |
+
+JSON text frames carry control signals: `hello`, `wake_detected`, `barge_in`, `playback_ack`, `flush`, `state`, `transcript`, `task_ledger`, `sleep`, and `runtime_override`.
+
+## Persona & ACP Isolation
+
+- `persona/` is mounted **read-only** in Docker.
+- At startup, Poko builds a clean runtime workspace view with root `AGENTS.md`, `.agents/skills/`, and explicit `SOUL.md` instructions.
+- `agy` and `codex-acp` each receive their own **writable persistent `HOME` volume** so OAuth credentials survive container replacement without mutating `persona/`.
+- `AcpSession` discovers `configOptions` from `session/new`, sets `model` first, re-reads choices, then sets effort (`thought_level` / `reasoning_effort` / `effort`) and verifies the effective value.
+- Unattended `session/request_permission` calls from background ACP jobs use a bounded auto-deny policy so jobs never hang silently.
+
+## Caller Role & Permissions
+
+Every audio connection carries `caller_role` (`owner` | `guest`):
+- Authenticated Web Console (`POKO_OWNER_TOKEN` → HttpOnly Cookie) runs as `owner`.
+- Future shared-room satellites can default to `guest` (allowlisted HA fast tools only) and upgrade to `owner` via local `sherpa-onnx` speaker verification in Phase 4.
+
+## Rollout Phases
+
+- **Phase 0**: Repo skeleton, core contracts, CI (L1/L2), and opt-in L4 runtime probe.
+- **Phase 1**: End-to-end Gemini 4 Live + `agy acp` loop with Web Console (second spoken command during running ACP job + Live reconnect survival + idle report delivery), allowlisted HA tools, Sonos ducking lease, and L3 synthetic audio replay.
+- **Phase 2**: Full `codex-acp` support, dynamic model/effort switching, three cancellation paths, wake-up summary for sleep-retained tasks, full `mcp.json` & `skills/` wiring.
+- **Phase 3**: `openWakeWord` (`Hey Poko`) + multi-satellite confidence arbitration + `OpenAILiveAdapter` (`gpt-live-1.1`).
+- **Phase 4**: Ultra-thin Pi / Mini PC hardware satellite client + optional `sherpa-onnx` speaker verification.

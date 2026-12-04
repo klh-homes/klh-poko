@@ -1,0 +1,129 @@
+"""Curated, typed allowlisted Live tools so the Live context stays small and fast."""
+
+from __future__ import annotations
+
+from klh_poko.config import PersonaConfig
+from klh_poko.conversation.ledger import CallerRole
+from klh_poko.live.base import ToolDeclaration
+
+
+def is_entity_allowed(
+    entity_id: str,
+    *,
+    config: PersonaConfig,
+    caller_role: CallerRole,
+) -> bool:
+    """Check whether ``entity_id`` is allowed for fast Live control under ``caller_role``."""
+    if "." not in entity_id:
+        return False
+    domain = entity_id.split(".", 1)[0]
+
+    allowed_domains = (
+        config.home.allowlisted_domains
+        if caller_role == "owner"
+        else config.permissions.guest_allowlisted_domains
+    )
+    if domain not in allowed_domains:
+        return False
+    if config.home.allowlisted_entities:
+        return entity_id in config.home.allowlisted_entities
+    return True
+
+
+def build_live_tool_declarations(*, allow_delegation: bool = True) -> list[ToolDeclaration]:
+    """Return the compact, curated tool surface exposed directly to the Live voice model."""
+    tools: list[ToolDeclaration] = [
+        ToolDeclaration(
+            name="home_control",
+            description=(
+                "Execute a fast allowlisted smart-home action (lights, switches, scenes, "
+                "climate, media_player). Resolve room/device names server-side."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "area": {"type": "string", "description": "Room or area name, e.g. 客廳"},
+                    "domain": {
+                        "type": "string",
+                        "enum": ["light", "switch", "scene", "climate", "media_player"],
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "turn_on",
+                            "turn_off",
+                            "toggle",
+                            "set_brightness",
+                            "set_temperature",
+                            "pause",
+                            "play",
+                        ],
+                    },
+                    "target": {"type": "string", "description": "Optional device or scene name"},
+                    "value": {"type": "number", "description": "Optional numeric level"},
+                },
+                "required": ["domain", "action"],
+            },
+            non_blocking=False,
+        ),
+    ]
+
+    if allow_delegation:
+        tools.extend(
+            [
+                ToolDeclaration(
+                    name="delegate_task",
+                    description=(
+                        "Dispatch a complex, multi-step, MCP, or personal task asynchronously "
+                        "to Poko's slow brain (ACP) while continuing the voice conversation."
+                    ),
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "task": {
+                                "type": "string",
+                                "description": "Clear, self-contained task description.",
+                            },
+                            "effort": {
+                                "type": "string",
+                                "enum": ["low", "medium", "high", "xhigh"],
+                                "description": "Optional reasoning effort override.",
+                            },
+                        },
+                        "required": ["task"],
+                    },
+                    non_blocking=True,
+                ),
+                ToolDeclaration(
+                    name="cancel_task",
+                    description="Explicitly cancel a running background slow-brain task.",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "task_id": {
+                                "type": "string",
+                                "description": "Task ID to cancel (or 'latest').",
+                            },
+                        },
+                        "required": ["task_id"],
+                    },
+                    non_blocking=False,
+                ),
+                ToolDeclaration(
+                    name="check_task_status",
+                    description="Check status or retrieve summary of background tasks.",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "task_id": {
+                                "type": "string",
+                                "description": "Optional task ID; omit to list recent tasks.",
+                            }
+                        },
+                    },
+                    non_blocking=False,
+                ),
+            ]
+        )
+
+    return tools

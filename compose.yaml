@@ -1,0 +1,25 @@
+services:
+  klh-poko:
+    build: .
+    container_name: klh-poko
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8765:8765"
+    volumes:
+      # Persona is mounted read-only; secrets come from env / CLI home volumes
+      - ./persona:/persona:ro
+      - poko_agy_home:/state/agy-home
+      - poko_codex_home:/state/codex-home
+      - poko_workspace:/state/workspace
+    environment:
+      POKO_PERSONA_DIR: /persona
+      POKO_AGY_HOME: /state/agy-home
+      POKO_CODEX_HOME: /state/codex-home
+      POKO_WORKSPACE_RUNTIME_DIR: /state/workspace
+
+volumes:
+  poko_agy_home:
+  poko_codex_home:
+  poko_workspace:

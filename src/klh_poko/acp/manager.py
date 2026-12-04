@@ -1,0 +1,531 @@
+"""Newline-delimited JSON-RPC 2.0 ACP client and per-job slow-brain manager.
+
+Key invariants:
+- One ACP session per concurrent delegated job (clean cancellation + per-task model/effort).
+- Dynamic ``configOptions`` discovery after ``session/new``: set ``model`` first,
+  re-read returned choices, then set effort (``thought_level`` / ``reasoning_effort`` /
+  ``effort``) and verify the effective value.
+- Unattended ``session/request_permission`` calls resolve via a bounded auto-deny path
+  so background voice jobs never hang silently.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from klh_poko.config import McpServerEntry
+
+EFFORT_OPTION_IDS = ("thought_level", "reasoning_effort", "effort")
+MODEL_OPTION_IDS = ("model",)
+
+
+@dataclass(frozen=True, slots=True)
+class SpawnSpec:
+    command: list[str]
+    env: dict[str, str]
+    cwd: Path
+
+
+@dataclass(frozen=True, slots=True)
+class AcpConfigOption:
+    id: str
+    category: str | None
+    current_value: str | None
+    values: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class AcpSessionResult:
+    text: str
+    stop_reason: str | None = None
+    effective_model: str | None = None
+    effective_effort: str | None = None
+    permission_denials: list[str] = field(default_factory=list)
+
+
+class AcpLauncher(ABC):
+    """Knows how to spawn a specific unmodified ACP CLI binary with an isolated HOME."""
+
+    @property
+    @abstractmethod
+    def adapter_id(self) -> str: ...
+
+    @abstractmethod
+    def build_spawn_spec(
+        self,
+        *,
+        workspace_dir: Path,
+        mcp_servers: dict[str, McpServerEntry],
+    ) -> SpawnSpec: ...
+
+    @abstractmethod
+    def translate_mcp_servers(
+        self,
+        mcp_servers: dict[str, McpServerEntry],
+    ) -> list[dict[str, Any]]: ...
+
+
+def parse_config_options(raw_options: list[dict[str, Any]] | None) -> list[AcpConfigOption]:
+    parsed: list[AcpConfigOption] = []
+    for item in raw_options or []:
+        opt_id = str(item.get("id", ""))
+        if not opt_id:
+            continue
+        category_raw = item.get("category")
+        category = str(category_raw) if category_raw is not None else None
+        current_raw = item.get("currentValue", item.get("value"))
+        current_value = str(current_raw) if current_raw is not None else None
+
+        values: list[str] = []
+        raw_choices = item.get("options") or item.get("values") or []
+        for choice in raw_choices:
+            if isinstance(choice, str):
+                values.append(choice)
+            elif isinstance(choice, dict):
+                if "value" in choice:
+                    values.append(str(choice["value"]))
+                elif "options" in choice and isinstance(choice["options"], list):
+                    for nested in choice["options"]:
+                        if isinstance(nested, dict) and "value" in nested:
+                            values.append(str(nested["value"]))
+        parsed.append(
+            AcpConfigOption(
+                id=opt_id,
+                category=category,
+                current_value=current_value,
+                values=values,
+            )
+        )
+    return parsed
+
+
+def find_config_option(
+    options: list[AcpConfigOption],
+    *,
+    preferred_ids: tuple[str, ...],
+    categories: tuple[str, ...],
+) -> AcpConfigOption | None:
+    for opt_id in preferred_ids:
+        for opt in options:
+            if opt.id == opt_id:
+                return opt
+    for opt in options:
+        if opt.category in categories:
+            return opt
+    return None
+
+
+def _select_deny_option_id(params: dict[str, Any]) -> str | None:
+    for opt in params.get("options") or []:
+        if not isinstance(opt, dict):
+            continue
+        kind = str(opt.get("kind", "")).lower()
+        opt_id = str(opt.get("optionId", opt.get("id", "")))
+        if kind in ("reject_once", "reject_always", "reject", "deny") and opt_id:
+            return opt_id
+    return None
+
+
+class AcpSession:
+    """One live stdio JSON-RPC 2.0 ACP subprocess session."""
+
+    def __init__(
+        self,
+        *,
+        process: asyncio.subprocess.Process,
+        permission_timeout_seconds: float = 5.0,
+        client_name: str = "klh-poko",
+        client_version: str = "0.1.0",
+    ) -> None:
+        if process.stdin is None or process.stdout is None:
+            raise RuntimeError("ACP subprocess must be spawned with piped stdin and stdout")
+        self._proc = process
+        self._stdin = process.stdin
+        self._stdout = process.stdout
+        self._permission_timeout_seconds = permission_timeout_seconds
+        self._client_name = client_name
+        self._client_version = client_version
+
+        self._next_id = 1
+        self._pending: dict[int, asyncio.Future[Any]] = {}
+        self._chunks: list[str] = []
+        self._permission_denials: list[str] = []
+        self._on_chunk: Callable[[str], None] | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._cancelled = False
+
+        self.session_id: str | None = None
+        self.config_options: list[AcpConfigOption] = []
+        self.effective_model: str | None = None
+        self.effective_effort: str | None = None
+
+    @classmethod
+    async def spawn(
+        cls,
+        spec: SpawnSpec,
+        *,
+        permission_timeout_seconds: float = 5.0,
+    ) -> AcpSession:
+        proc = await asyncio.create_subprocess_exec(
+            *spec.command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(spec.cwd),
+            env=spec.env,
+        )
+        session = cls(
+            process=proc,
+            permission_timeout_seconds=permission_timeout_seconds,
+        )
+        session._reader_task = asyncio.create_task(session._read_loop())
+        return session
+
+    async def initialize_and_open(
+        self,
+        *,
+        cwd: Path,
+        mcp_servers: list[dict[str, Any]],
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> list[AcpConfigOption]:
+        await self.request(
+            "initialize",
+            {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {
+                    "name": self._client_name,
+                    "version": self._client_version,
+                },
+            },
+        )
+        new_resp = await self.request(
+            "session/new",
+            {
+                "cwd": str(cwd),
+                "mcpServers": mcp_servers,
+            },
+        )
+        self.session_id = str(new_resp["sessionId"])
+        self.config_options = parse_config_options(new_resp.get("configOptions"))
+
+        # Discover and apply model first, re-read returned choices, then apply effort.
+        if model is not None:
+            model_opt = find_config_option(
+                self.config_options,
+                preferred_ids=MODEL_OPTION_IDS,
+                categories=("model",),
+            )
+            if model_opt is not None:
+                if model_opt.values and model not in model_opt.values:
+                    raise ValueError(
+                        f"Requested model '{model}' not in advertised choices: {model_opt.values}"
+                    )
+                resp = await self.set_config_option(model_opt.id, model)
+                self.config_options = parse_config_options(resp.get("configOptions"))
+                verified = find_config_option(
+                    self.config_options,
+                    preferred_ids=(model_opt.id,),
+                    categories=("model",),
+                )
+                self.effective_model = verified.current_value if verified else model
+
+        if effort is not None:
+            effort_opt = find_config_option(
+                self.config_options,
+                preferred_ids=EFFORT_OPTION_IDS,
+                categories=("thought_level", "reasoning_effort", "effort"),
+            )
+            if effort_opt is not None:
+                if effort_opt.values and effort not in effort_opt.values:
+                    raise ValueError(
+                        f"Requested effort '{effort}' not in advertised choices: "
+                        f"{effort_opt.values}"
+                    )
+                resp = await self.set_config_option(effort_opt.id, effort)
+                self.config_options = parse_config_options(resp.get("configOptions"))
+                verified = find_config_option(
+                    self.config_options,
+                    preferred_ids=(effort_opt.id,),
+                    categories=("thought_level", "reasoning_effort", "effort"),
+                )
+                self.effective_effort = verified.current_value if verified else effort
+
+        # Record current advertised values if caller left defaults untouched.
+        if self.effective_model is None:
+            opt = find_config_option(
+                self.config_options, preferred_ids=MODEL_OPTION_IDS, categories=("model",)
+            )
+            if opt is not None:
+                self.effective_model = opt.current_value
+        if self.effective_effort is None:
+            opt = find_config_option(
+                self.config_options,
+                preferred_ids=EFFORT_OPTION_IDS,
+                categories=("thought_level", "reasoning_effort", "effort"),
+            )
+            if opt is not None:
+                self.effective_effort = opt.current_value
+
+        return self.config_options
+
+    async def set_config_option(self, config_id: str, value: str) -> dict[str, Any]:
+        if self.session_id is None:
+            raise RuntimeError("ACP session has not been opened")
+        return await self.request(
+            "session/set_config_option",
+            {
+                "sessionId": self.session_id,
+                "configId": config_id,
+                "value": value,
+            },
+        )
+
+    async def prompt(
+        self,
+        text: str,
+        *,
+        on_chunk: Callable[[str], None] | None = None,
+    ) -> AcpSessionResult:
+        if self.session_id is None:
+            raise RuntimeError("ACP session has not been opened")
+        if self._cancelled:
+            return AcpSessionResult(
+                text="",
+                stop_reason="cancelled",
+                effective_model=self.effective_model,
+                effective_effort=self.effective_effort,
+            )
+        self._chunks.clear()
+        self._permission_denials.clear()
+        self._on_chunk = on_chunk
+        try:
+            resp = await self.request(
+                "session/prompt",
+                {
+                    "sessionId": self.session_id,
+                    "prompt": [{"type": "text", "text": text}],
+                },
+            )
+        finally:
+            self._on_chunk = None
+
+        stop_reason = resp.get("stopReason") if isinstance(resp, dict) else None
+        return AcpSessionResult(
+            text="".join(self._chunks).strip(),
+            stop_reason=str(stop_reason) if stop_reason is not None else None,
+            effective_model=self.effective_model,
+            effective_effort=self.effective_effort,
+            permission_denials=list(self._permission_denials),
+        )
+
+    async def cancel(self) -> None:
+        self._cancelled = True
+        if self.session_id is None:
+            return
+        await self.notify("session/cancel", {"sessionId": self.session_id})
+
+    async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        req_id = self._next_id
+        self._next_id += 1
+        fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self._pending[req_id] = fut
+        await self._write_json(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": params,
+            }
+        )
+        result = await fut
+        return result if isinstance(result, dict) else {"value": result}
+
+    async def notify(self, method: str, params: dict[str, Any]) -> None:
+        await self._write_json(
+            {
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": params,
+            }
+        )
+
+    async def close(self) -> None:
+        if self._proc.returncode is None:
+            self._proc.terminate()
+            try:
+                await asyncio.wait_for(self._proc.wait(), timeout=2.0)
+            except TimeoutError:
+                self._proc.kill()
+                await self._proc.wait()
+        if self._reader_task is not None:
+            self._reader_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._reader_task
+
+    async def _write_json(self, payload: dict[str, Any]) -> None:
+        line = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        self._stdin.write(line)
+        await self._stdin.drain()
+
+    async def _read_loop(self) -> None:
+        try:
+            while True:
+                raw = await self._stdout.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(msg, dict):
+                    await self._handle_message(msg)
+        finally:
+            code = await self._proc.wait()
+            err = RuntimeError(f"ACP subprocess exited unexpectedly (code={code})")
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(err)
+            self._pending.clear()
+
+    async def _handle_message(self, msg: dict[str, Any]) -> None:
+        # Response to one of our outbound requests
+        if "id" in msg and "method" not in msg:
+            req_id = msg["id"]
+            fut = self._pending.pop(req_id, None)
+            if fut is None or fut.done():
+                return
+            if "error" in msg and msg["error"] is not None:
+                err_obj = msg["error"]
+                fut.set_exception(
+                    RuntimeError(
+                        f"ACP error {err_obj.get('code')}: {err_obj.get('message', err_obj)}"
+                    )
+                )
+            else:
+                fut.set_result(msg.get("result"))
+            return
+
+        method = msg.get("method")
+        params = msg.get("params") or {}
+
+        # Inbound notification: session/update
+        if method == "session/update" and isinstance(params, dict):
+            update = params.get("update") or {}
+            if isinstance(update, dict):
+                kind = update.get("sessionUpdate")
+                if kind == "agent_message_chunk":
+                    content = update.get("content") or {}
+                    if isinstance(content, dict) and content.get("type") == "text":
+                        text = str(content.get("text", ""))
+                        if text:
+                            self._chunks.append(text)
+                            if self._on_chunk is not None:
+                                self._on_chunk(text)
+                elif kind == "config_option_update":
+                    self.config_options = parse_config_options(update.get("configOptions"))
+            return
+
+        # Inbound request: session/request_permission (bounded unattended auto-deny)
+        if method == "session/request_permission" and "id" in msg:
+            req_id = msg["id"]
+            tool_call = params.get("toolCall") if isinstance(params, dict) else {}
+            title = (
+                str(tool_call.get("title", "unknown tool"))
+                if isinstance(tool_call, dict)
+                else "unknown tool"
+            )
+            self._permission_denials.append(title)
+
+            if self._cancelled:
+                outcome: dict[str, Any] = {"outcome": "cancelled"}
+            else:
+                deny_id = _select_deny_option_id(params if isinstance(params, dict) else {})
+                if deny_id is not None:
+                    outcome = {"outcome": "selected", "optionId": deny_id}
+                else:
+                    outcome = {"outcome": "cancelled"}
+
+            await self._write_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"outcome": outcome},
+                }
+            )
+
+
+class AcpBrainManager:
+    """Manages one dedicated ``AcpSession`` per concurrent delegated job."""
+
+    def __init__(
+        self,
+        *,
+        launchers: dict[str, AcpLauncher],
+        workspace_dir: Path,
+        mcp_servers: dict[str, McpServerEntry],
+        permission_timeout_seconds: float = 5.0,
+    ) -> None:
+        self._launchers = launchers
+        self._workspace_dir = workspace_dir
+        self._mcp_servers = mcp_servers
+        self._permission_timeout_seconds = permission_timeout_seconds
+        self._active_sessions: dict[str, AcpSession] = {}
+
+    @property
+    def active_job_ids(self) -> list[str]:
+        return list(self._active_sessions.keys())
+
+    async def run_job(
+        self,
+        *,
+        job_id: str,
+        adapter: str,
+        prompt: str,
+        model: str | None = None,
+        effort: str | None = None,
+        on_chunk: Callable[[str], None] | None = None,
+    ) -> AcpSessionResult:
+        launcher = self._launchers.get(adapter)
+        if launcher is None:
+            raise KeyError(f"Unknown ACP adapter: {adapter}")
+
+        spec = launcher.build_spawn_spec(
+            workspace_dir=self._workspace_dir,
+            mcp_servers=self._mcp_servers,
+        )
+        translated_mcp = launcher.translate_mcp_servers(self._mcp_servers)
+        session = await AcpSession.spawn(
+            spec,
+            permission_timeout_seconds=self._permission_timeout_seconds,
+        )
+        self._active_sessions[job_id] = session
+        try:
+            await session.initialize_and_open(
+                cwd=self._workspace_dir,
+                mcp_servers=translated_mcp,
+                model=model,
+                effort=effort,
+            )
+            return await session.prompt(prompt, on_chunk=on_chunk)
+        finally:
+            self._active_sessions.pop(job_id, None)
+            await session.close()
+
+    async def cancel_job(self, job_id: str) -> str | None:
+        session = self._active_sessions.get(job_id)
+        if session is None:
+            return None
+        await session.cancel()
+        return None

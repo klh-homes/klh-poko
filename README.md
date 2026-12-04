@@ -1,3 +1,42 @@
 # klh-poko
 
-Poko — low-latency, full-duplex Live Voice Agent (`Hey Poko`) for `klh-homes`.
+**Poko** (`Hey Poko`) is a standalone, low-latency, full-duplex Live Voice Agent for `klh-homes`.
+
+It pairs a fast speech-to-speech Live Voice layer with an asynchronous, non-blocking **Agent Client Protocol (ACP)** slow brain so you can keep conversing naturally while complex tasks (MCP tools, skills, multi-step analysis) run in the background and report back when you pause.
+
+## Architecture at a Glance
+
+- **Fast Brain (Live Voice Adapter)**:
+  - Primary: **Gemini 4 Live** (`gemini-4-live`, default `MINIMAL` thinking for ~0.39s TTFA + native `WHEN_IDLE`, with `context_window_compression` & `session_resumption`).
+  - Secondary (Phase 3): **OpenAI Live** (`gpt-live-1.1` via `/v1/live/sessions`, configurable).
+- **Slow Brain (ACP Manager — 1 session per concurrent job)**:
+  - Primary: unmodified **`agy acp`** (Antigravity CLI running `gemini-4-hydrogen` / selectable model & effort).
+  - Secondary: **`codex-acp`** (OpenAI models & effort).
+  - Dynamically discovers ACP `configOptions` after `session/new` (sets `model`, re-reads choices, sets `thought_level` / `reasoning_effort`, verifies effective value).
+- **Persona & Workspace (`persona/`)**:
+  - Read-only mounted `persona.yaml`, `SOUL.md`, `AGENTS.md`, `mcp.json`, and `skills/`.
+  - Each ACP CLI gets its own writable persistent `HOME` volume for login state.
+- **Audio & Web Console**:
+  - Unified `/ws/audio` LAN WebSocket carrying 20ms PCM frames (`16kHz` in / `24kHz` out) with `stream_epoch`, `seq`, `sample_pos`, and playback ACK.
+  - Embedded static Web Debug Console (`/`) using browser `AudioWorklet` + WebRTC AEC, protected by `POKO_OWNER_TOKEN`.
+- **Smart Home**:
+  - Curated allowlisted fast HA tools on the Live surface; full `ha-mcp` behind ACP.
+  - Lease-based Sonos ducking (`SonosDuckingManager`) that relinquishes control if the user manually changes volume or regrouping.
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design and rollout phases.
+
+## Quickstart (Local Dev)
+
+```bash
+cp .env.example .env
+uv sync --group dev
+uv run pytest -m "not live"
+uv run klh-poko
+```
+
+## Testing Layers
+
+- **L1 Unit (`tests/unit/`)**: Monotonic-clock state machine, Task Ledger, Sonos ducking leases, 20ms PCM framing, persona loader. `$0`, runs in CI.
+- **L2 Protocol Contract (`tests/contract/`)**: Loopback Fake Live WS + real fake ACP child process (NDJSON) testing barge-in flush, non-blocking delegation, `GoAway` reconnect reconciliation, dynamic `configOptions`, `session/cancel`, and bounded permission auto-deny. `$0`, runs in CI.
+- **L3 Audio Replay (`tests/audio/`)**: Synthetic PCM & golden WAV replay harness. `$0`.
+- **L4 Live Probe (`tests/live/`)**: Opt-in real runtime verification (`uv run pytest -m live -s`). Excluded from CI.
