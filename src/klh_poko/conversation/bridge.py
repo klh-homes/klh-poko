@@ -107,8 +107,9 @@ class ConversationBridge:
             persona.config.live.thinking_level
         )
         self._brain_adapter: Literal["agy", "codex"] = persona.config.brain.default_adapter
-        self._brain_model: str = persona.config.brain.default_model
-        self._brain_effort: str = persona.config.brain.default_effort
+        self._brain_model, self._brain_effort = persona.config.brain.defaults_for(
+            self._brain_adapter
+        )
 
         self._live: LiveVoiceAdapter | None = None
         self._live_loop_task: asyncio.Task[None] | None = None
@@ -184,6 +185,8 @@ class ConversationBridge:
         return await self._brain_manager.cancel_job(self._brain_job_key(task_id))
 
     async def emit_state(self, event: StateEvent) -> None:
+        event.brain_adapter = self._brain_adapter
+        event.brain_effort = self._brain_effort
         await self._safe_send_json(event.model_dump_json())
 
     async def emit_wake_reminder(self, tasks: list[TaskRecord]) -> None:
@@ -333,16 +336,15 @@ class ConversationBridge:
             self._live_thinking_level = override.live_thinking_level
         if override.brain_adapter is not None:
             self._brain_adapter = override.brain_adapter
-            if override.brain_model is None:
-                self._brain_model = (
-                    self._persona.config.brain.default_model
-                    if override.brain_adapter == "agy"
-                    else self._persona.config.brain.codex.default_model
-                )
+            self._brain_model, self._brain_effort = self._persona.config.brain.defaults_for(
+                override.brain_adapter
+            )
         if override.brain_model is not None:
             self._brain_model = override.brain_model
         if override.brain_effort is not None:
             self._brain_effort = override.brain_effort
+        if override.brain_adapter is not None or override.brain_effort is not None:
+            await self.emit_state(self.coordinator.snapshot_state())
         if override.simulated_role is not None and self._authenticated_role == "owner":
             previous_role = self.coordinator.caller_role
             self.coordinator.caller_role = override.simulated_role

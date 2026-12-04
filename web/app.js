@@ -170,6 +170,8 @@ function connectWs() {
     if (typeof ev.data === "string") {
       const msg = JSON.parse(ev.data);
       if (msg.type === "state") {
+        if (msg.brain_adapter) els.brainAdapter.value = msg.brain_adapter;
+        if (msg.brain_effort) els.brainEffort.value = msg.brain_effort;
         streamEpoch = msg.stream_epoch;
         isAwake = Boolean(msg.awake);
         els.wakeBtn.disabled = isAwake;

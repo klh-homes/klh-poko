@@ -154,6 +154,10 @@ def create_app(
         )
 
     loaded_persona = persona or load_persona(cfg.poko_persona_dir, env=cfg.build_persona_env())
+    if cfg.poko_brain_adapter is not None:
+        loaded_persona = loaded_persona.model_copy(deep=True)
+        loaded_persona.config.brain.default_adapter = cfg.poko_brain_adapter
+    brain = loaded_persona.config.brain
     workspace_dir = build_workspace_view(loaded_persona, cfg.resolved_workspace_dir)
     web_dir = resolve_web_dir(cfg.poko_web_dir)
 
@@ -252,7 +256,7 @@ def create_app(
             "live_model": loaded_persona.config.live.model,
             "live_configured": effective_live_factory is not None,
             "brain_adapter": loaded_persona.config.brain.default_adapter,
-            "brain_model": loaded_persona.config.brain.default_model,
+            "brain_model": brain.defaults_for(brain.default_adapter)[0],
             "ha_mode": loaded_persona.config.home.mode,
             "ha_configured": (
                 effective_home_assist_mcp is not None
