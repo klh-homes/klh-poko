@@ -371,8 +371,8 @@ def create_app(
                     msg_type = payload.get("type")
 
                     if msg_type == "hello":
-                        HelloMessage.model_validate(payload)
-                        await bridge.wake()
+                        hello = HelloMessage.model_validate(payload)
+                        await bridge.hello(hello)
                     elif msg_type == "wake_detected":
                         WakeDetectedMessage.model_validate(payload)
                         await bridge.wake()

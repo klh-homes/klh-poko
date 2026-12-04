@@ -184,3 +184,43 @@ def test_synthetic_audio_replay_barge_in_flush_and_epoch_filter(tmp_path: Path) 
         # Client advances filter epoch -> any stale epoch-0 frame is strictly discarded.
         epoch_filter.advance_epoch(flush_msg["stream_epoch"])
         assert epoch_filter.accept(received_audio[0]) is False
+
+
+def test_satellite_standby_opens_live_only_after_detection_and_rearms(tmp_path: Path) -> None:
+    sessions = []
+
+    class TrackingLive(_EchoLiveAdapter):
+        closed = False
+
+        async def close(self) -> None:
+            await super().close()
+            self.closed = True
+
+    def factory() -> TrackingLive:
+        live = TrackingLive()
+        sessions.append(live)
+        return live
+
+    settings = ServerSettings(
+        poko_persona_dir=Path(__file__).resolve().parents[2] / "persona",
+        poko_workspace_runtime_dir=tmp_path / "workspace",
+        poko_satellite_token="test-satellite",
+    )
+    with TestClient(create_app(settings=settings, live_factory=factory)).websocket_connect(
+        "/ws/audio", headers={"Authorization": "Bearer test-satellite"}
+    ) as ws:
+        assert not ws.receive_json()["awake"]
+        assert ws.receive_json()["type"] == "task_ledger"
+        ws.send_json({"type": "hello", "mode": "standby", "satellite_id": "living-room"})
+        assert not ws.receive_json()["awake"]
+        assert not sessions
+        for count in [1, 2]:
+            ws.send_json({"type": "wake_detected", "confidence": 0.85})
+            assert ws.receive_json()["awake"]
+            assert len(sessions) == count
+            ws.send_json({"type": "sleep"})
+            assert ws.receive_json()["type"] == "flush"
+            assert not ws.receive_json()["awake"]
+            assert ws.receive_json()["type"] == "task_ledger"
+            assert ws.receive_json() == {"type": "sleep_notice", "pending_tasks": False}
+            assert sessions[-1].closed

@@ -1,0 +1,8 @@
+# openWakeWord 0.6 uses NumPy 1.x and publishes Linux TFLite wheels through CPython 3.11.
+numpy<2
+openwakeword==0.6.0
+onnxruntime<2
+pydantic>=2.10,<3
+sounddevice>=0.5,<0.6
+websockets>=15,<17
+webrtcvad-wheels==2.0.14.post1

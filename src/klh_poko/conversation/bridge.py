@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import time
 from collections.abc import Callable
 from typing import Any, Literal, Protocol
@@ -14,6 +15,7 @@ from klh_poko.audio.protocol import (
     OUTPUT_FRAME_BYTES,
     AudioFrame,
     FlushCommand,
+    HelloMessage,
     PcmAggregator,
     RuntimeOverrideMessage,
     SearchGroundingEvent,
@@ -128,6 +130,8 @@ class ConversationBridge:
         self._pending_live_refresh = False
         self._live_session_role: CallerRole | None = None
         self._suppress_provider_audio = False
+        self._lifecycle_lock = asyncio.Lock()
+        self._local_wake = False
         self._closed = False
         self._task_counter = 0
 
@@ -223,7 +227,18 @@ class ConversationBridge:
         await self.emit_task_ledger()
         self._watchdog_task = asyncio.create_task(self._watchdog_loop())
 
+    async def hello(self, hello: HelloMessage) -> None:
+        self._local_wake = hello.mode == "standby"
+        if self._local_wake:
+            await self.emit_state(self.coordinator.snapshot_state())
+        else:
+            await self.wake()
+
     async def wake(self) -> None:
+        async with self._lifecycle_lock:
+            await self._wake()
+
+    async def _wake(self) -> None:
         if self.coordinator.awake and self._live is not None:
             return
         # Clear any stale resumption state and detach outstanding jobs from any closed
@@ -259,7 +274,15 @@ class ConversationBridge:
         old, self._follow_ups = self._follow_ups, FollowUpSessions(self._clock)
         await old.close()
 
-    async def sleep(self) -> None:
+    async def sleep(self, *, origin: LiveVoiceAdapter | None = None) -> None:
+        async with self._lifecycle_lock:
+            if origin is not None and self._live is not origin:
+                return
+            if self.coordinator.awake:
+                await self.coordinator.sleep()
+                await self._finish_sleep()
+
+    async def _finish_sleep(self) -> None:
         await self._reset_follow_ups()
         self._resumption_handle = None
         self._resumable = False
@@ -272,9 +295,16 @@ class ConversationBridge:
             surviving_call_ids=set(),
             now=self._clock(),
         )
-        await self.coordinator.sleep()
         await self.emit_task_ledger()
         await self._disconnect_live()
+        if self._local_wake:
+            pending = any(
+                task.exec_status == "running"
+                for task in self._ledger.list_for_conversation(self.conversation_id)
+            )
+            await self._safe_send_json(
+                json.dumps({"type": "sleep_notice", "pending_tasks": pending})
+            )
 
     async def close(self) -> None:
         self._closed = True
@@ -414,6 +444,7 @@ class ConversationBridge:
             thinking_level=self._live_thinking_level,
             tools=build_live_tool_declarations(
                 allow_delegation=self.coordinator.can_delegate_task(),
+                allow_sleep=self._local_wake,
                 home_tools=home_tools if use_assist_mcp_tools else None,
                 include_legacy_home_control=not use_assist_mcp_tools,
             ),
@@ -489,7 +520,8 @@ class ConversationBridge:
                 await self._safe_send_json(ev.model_dump_json())
             elif isinstance(ev, TranscriptDeltaEvent):
                 if ev.role == "user":
-                    self.coordinator.note_user_turn()
+                    if ev.text.strip():
+                        self.coordinator.note_user_turn()
                 elif not self._suppress_provider_audio:
                     self.coordinator.note_output_transcript(ev.text)
                 await self._safe_send_json(
@@ -685,6 +717,9 @@ class ConversationBridge:
         origin_adapter: LiveVoiceAdapter,
     ) -> None:
         if (id(origin_adapter), ev.call_id) in self._cancelled_call_ids:
+            return
+        if ev.name == "sleep_conversation" and self._local_wake:
+            await self.sleep(origin=origin_adapter)
             return
         if ev.name in {"delegate_task", "cancel_task", "check_task_status"} and (
             not self.coordinator.can_delegate_task()
@@ -994,18 +1029,9 @@ class ConversationBridge:
                 if await self.coordinator.check_report_timeout():
                     await self.emit_task_ledger()
                 await self._follow_ups.expire()
-                if await self.coordinator.check_idle_timeout():
-                    await self._reset_follow_ups()
-                    self._resumption_handle = None
-                    self._resumable = False
-                    self._pending_context_notes.clear()
-                    self._ledger.reconcile_reconnect(
-                        self.conversation_id,
-                        surviving_call_ids=set(),
-                        now=self._clock(),
-                    )
-                    await self.emit_task_ledger()
-                    await self._disconnect_live()
+                async with self._lifecycle_lock:
+                    if await self.coordinator.check_idle_timeout():
+                        await self._finish_sleep()
         except asyncio.CancelledError:
             raise
 

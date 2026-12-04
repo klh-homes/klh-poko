@@ -45,6 +45,10 @@ uv run pytest
 uv run klh-poko
 ```
 
+## Local wake-word satellite
+
+The [Phase 3A Linux client](satellite/README.md) listens locally for Hey Jarvis and connects to Live on detection. The Web Console also supports manual wake.
+
 ## Testing Layers
 
 - **L1 Unit (`tests/unit/`)**: Monotonic-clock state machine, Task Ledger, 20ms PCM framing, HA fast tools, persona loader. `$0`, runs in CI.

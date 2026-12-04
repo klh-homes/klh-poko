@@ -26,7 +26,7 @@ class LiveConfig(BaseModel):
     model: str = "gemini-4-live"
     voice: str = "Aoede"
     thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"] = "MINIMAL"
-    idle_timeout_seconds: float = 90.0
+    idle_timeout_seconds: float = 30.0
     enable_context_compression: bool = True
     enable_session_resumption: bool = True
     openai: OpenAILiveConfig = Field(default_factory=OpenAILiveConfig)

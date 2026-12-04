@@ -41,6 +41,8 @@ Binary frames carry a 17-byte network-endian (`!BIIQ`) header followed by raw PC
 | `seq` | `uint32` | Monotonic sequence number within epoch |
 | `sample_pos` | `uint64` | Cumulative sample offset for playback ACK and truncation |
 
+A satellite registers with `hello(mode="standby")` and sends `wake_detected` on local inference. The existing Console hello starts Live immediately. On sleep, the satellite receives `sleep_notice` after Live disconnects and renders its farewell locally.
+
 JSON text frames carry control signals: `hello`, `wake_detected`, `barge_in`, `playback_ack`, `flush`, `state`, `transcript`, `task_ledger`, `sleep`, and `runtime_override`.
 
 ## Persona & ACP Isolation
@@ -62,5 +64,5 @@ Every audio connection carries `caller_role` (`owner` | `guest`):
 - **Phase 0**: Repo skeleton, core contracts, CI (L1/L2), and opt-in L4 runtime probe.
 - **Phase 1**: End-to-end Gemini 4 Live + `agy acp` loop with Web Console (second spoken command during running ACP job + Live reconnect survival + idle report delivery), curated allowlisted HA REST tools, and L3 synthetic audio replay. (Wake-time Sonos ducking is intentionally kept out of Poko Core; if needed in Phase 4, HA automations can react to Poko wake/sleep state events.)
 - **Phase 2**: Full `codex-acp` support, dynamic model/effort switching, three cancellation paths, sequential wake delivery of sleep-retained results, full `mcp.json` & `skills/` wiring.
-- **Phase 3**: `openWakeWord` (`Hey Poko`) + multi-satellite confidence arbitration + `OpenAILiveAdapter` (`gpt-live-1.1`).
+- **Phase 3**: Single-room local wake (3A, using the included Hey Jarvis model), custom `openWakeWord` (`Hey Poko`) + multi-satellite confidence arbitration + `OpenAILiveAdapter` (`gpt-live-1.1`).
 - **Phase 4**: Ultra-thin Pi / Mini PC hardware satellite client + optional `sherpa-onnx` speaker verification.
