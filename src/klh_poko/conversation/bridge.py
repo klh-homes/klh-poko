@@ -110,6 +110,8 @@ class ConversationBridge:
         self._watchdog_task: asyncio.Task[None] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._cancelled_task_ids: set[str] = set()
+        self._cancelled_call_ids: set[tuple[int, str]] = set()
+        self._pending_context_notes: list[str] = []
 
         self._resumption_handle: str | None = None
         self._resumable: bool = False
@@ -139,8 +141,12 @@ class ConversationBridge:
         live = self._live
         if live is not None:
             if record.provider_call_id is not None and not record.needs_fresh_context_delivery:
+                call_id = record.provider_call_id
+                # Detach immediately so a disconnect/reconnect before first playback ACK
+                # retries via fresh context and NEVER resends a duplicate will_continue=False.
+                self._ledger.detach_call_id(self.conversation_id, record.task_id, self._clock())
                 await live.send_tool_response(
-                    call_id=record.provider_call_id,
+                    call_id=call_id,
                     name="delegate_task",
                     result={
                         "status": record.exec_status,
@@ -160,7 +166,7 @@ class ConversationBridge:
             await self._safe_send_json(
                 TranscriptEvent(role="assistant", text=summary, final=True).model_dump_json()
             )
-            await self.coordinator.set_model_active(False)
+            await self.coordinator.settle_console_only_report(record.task_id)
         await self.emit_task_ledger()
 
     async def cancel_brain_job(self, task_id: str) -> str | None:
@@ -198,28 +204,44 @@ class ConversationBridge:
         self._watchdog_task = asyncio.create_task(self._watchdog_loop())
 
     async def wake(self) -> None:
-        # Clear any stale resumption state from a previous awake session.
+        # Clear any stale resumption state and detach outstanding jobs from any closed
+        # Live session so a fresh wake never receives an old adapter's provider_call_id.
         self._resumption_handle = None
         self._resumable = False
         self._suppress_provider_audio = False
         self.coordinator.set_delivery_suspended(False)
+        reconciled = self._ledger.reconcile_reconnect(
+            self.conversation_id,
+            surviving_call_ids=set(),
+            now=self._clock(),
+        )
 
         if self._live is None and self._live_factory is not None:
             await self._connect_live(resumption_handle=None)
 
         await self.coordinator.wake()
+        if reconciled:
+            await self.emit_task_ledger()
 
     async def sleep(self) -> None:
         self._resumption_handle = None
         self._resumable = False
         self._suppress_provider_audio = False
+        self._pending_context_notes.clear()
         self.coordinator.set_delivery_suspended(False)
+        self._ledger.reconcile_reconnect(
+            self.conversation_id,
+            surviving_call_ids=set(),
+            now=self._clock(),
+        )
         await self.coordinator.sleep()
         await self.emit_task_ledger()
         await self._disconnect_live()
 
     async def close(self) -> None:
         self._closed = True
+        self._pending_context_notes.clear()
+        self._cancelled_call_ids.clear()
         if self._watchdog_task is not None:
             self._watchdog_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -321,13 +343,14 @@ class ConversationBridge:
             resumption_handle=resumption_handle,
         )
 
-    async def _connect_live(self, *, resumption_handle: str | None) -> None:
+    async def _connect_live(self, *, resumption_handle: str | None) -> LiveVoiceAdapter | None:
         if self._live_factory is None:
-            return
+            return None
         adapter = self._live_factory()
         await adapter.connect(self._build_live_config(resumption_handle=resumption_handle))
         self._live = adapter
         self._live_loop_task = asyncio.create_task(self._consume_live_events(adapter))
+        return adapter
 
     async def _disconnect_live(self) -> None:
         task = self._live_loop_task
@@ -383,6 +406,10 @@ class ConversationBridge:
             elif isinstance(ev, ToolCallEvent):
                 self._spawn_bg(self._handle_tool_call(ev, origin_adapter=adapter))
             elif isinstance(ev, ToolCallCancellationEvent):
+                # Record cancelled call IDs synchronously before yielding so any queued
+                # ToolCallEvent background task that has not registered yet is aborted.
+                for call_id in ev.call_ids:
+                    self._cancelled_call_ids.add((id(adapter), call_id))
                 await self.coordinator.handle_provider_tool_cancellation(ev.call_ids)
                 await self.emit_task_ledger()
             elif isinstance(ev, SessionResumptionEvent):
@@ -429,9 +456,10 @@ class ConversationBridge:
             )
 
             last_exc: Exception | None = None
+            replacement_live: LiveVoiceAdapter | None = None
             for _attempt in range(self._max_reconnect_attempts):
                 try:
-                    await self._connect_live(resumption_handle=use_handle)
+                    replacement_live = await self._connect_live(resumption_handle=use_handle)
                     last_exc = None
                     break
                 except Exception as exc:
@@ -456,6 +484,15 @@ class ConversationBridge:
                     final=True,
                 ).model_dump_json()
             )
+            # Deliver any fast-tool completion notes that finished while the replacement
+            # handshake was still in flight.
+            if self._pending_context_notes and replacement_live is not None:
+                notes = list(self._pending_context_notes)
+                self._pending_context_notes.clear()
+                for note in notes:
+                    with contextlib.suppress(Exception):
+                        await replacement_live.send_text_context(note, end_of_turn=True)
+
             # Re-enable delivery now that the replacement adapter is live, then reconcile
             # detached call IDs and drain any reports that finished during reconnect.
             self.coordinator.set_delivery_suspended(False)
@@ -485,7 +522,7 @@ class ConversationBridge:
         ``call_id`` to the replacement adapter; optionally inject a fresh-context note
         without re-running side-effecting home actions.
         """
-        if self._live is origin_adapter:
+        if self._live is origin_adapter and not self._reconnecting:
             try:
                 await origin_adapter.send_tool_response(
                     call_id=call_id,
@@ -496,11 +533,18 @@ class ConversationBridge:
                 )
                 return True
             except Exception:
+                if fresh_context_fallback and self.coordinator.awake:
+                    self._pending_context_notes.append(fresh_context_fallback)
                 return False
 
-        if fresh_context_fallback and self._live is not None and self.coordinator.awake:
-            with contextlib.suppress(Exception):
-                await self._live.send_text_context(fresh_context_fallback, end_of_turn=True)
+        if fresh_context_fallback and self.coordinator.awake:
+            if self._live is not None and not self._reconnecting:
+                try:
+                    await self._live.send_text_context(fresh_context_fallback, end_of_turn=True)
+                except Exception:
+                    self._pending_context_notes.append(fresh_context_fallback)
+            else:
+                self._pending_context_notes.append(fresh_context_fallback)
         return False
 
     async def _handle_tool_call(
@@ -509,6 +553,8 @@ class ConversationBridge:
         *,
         origin_adapter: LiveVoiceAdapter,
     ) -> None:
+        if (id(origin_adapter), ev.call_id) in self._cancelled_call_ids:
+            return
         if ev.name == "home_control":
             result = await self._home_executor.execute_home_control(
                 ev.args,
@@ -621,6 +667,9 @@ class ConversationBridge:
             )
             return
 
+        if (id(origin_adapter), ev.call_id) in self._cancelled_call_ids:
+            return
+
         self._task_counter += 1
         task_id = f"t-{self._task_counter}"
         prompt_text = str(ev.args.get("task", "")).strip()
@@ -631,6 +680,7 @@ class ConversationBridge:
         # Register in ledger AND start the cancellable worker BEFORE publishing the ledger
         # or awaiting interim acknowledgement, so an early cancel cannot race worker launch
         # and an ack transport error cannot orphan a running ledger entry.
+        ack_done = asyncio.Event()
         self.coordinator.register_task(
             task_id=task_id,
             description=prompt_text,
@@ -646,23 +696,29 @@ class ConversationBridge:
                 adapter=adapter,
                 model=model,
                 effort=effort,
+                ack_done=ack_done,
             )
         )
         await self.emit_task_ledger()
 
         # Acknowledge immediately (non-blocking) so Live keeps conversing while ACP runs.
-        acked = await self._send_scoped_tool_response(
-            origin_adapter=origin_adapter,
-            call_id=ev.call_id,
-            name=ev.name,
-            result={"status": "accepted", "task_id": task_id},
-            scheduling="SILENT",
-            will_continue=True,
-        )
-        if not acked:
-            rec = self._ledger.get(self.conversation_id, task_id)
-            if rec is not None and rec.exec_status == "running":
-                rec.needs_fresh_context_delivery = True
+        # Fast jobs wait on ack_done before delivering their terminal response so accepted
+        # (will_continue=True) always precedes completed (will_continue=False).
+        try:
+            acked = await self._send_scoped_tool_response(
+                origin_adapter=origin_adapter,
+                call_id=ev.call_id,
+                name=ev.name,
+                result={"status": "accepted", "task_id": task_id},
+                scheduling="SILENT",
+                will_continue=True,
+            )
+            if not acked:
+                rec = self._ledger.get(self.conversation_id, task_id)
+                if rec is not None and rec.exec_status == "running":
+                    rec.needs_fresh_context_delivery = True
+        finally:
+            ack_done.set()
 
     async def _run_acp_job(
         self,
@@ -672,6 +728,7 @@ class ConversationBridge:
         adapter: str,
         model: str,
         effort: str,
+        ack_done: asyncio.Event,
     ) -> None:
         assert self._brain_manager is not None
         if task_id in self._cancelled_task_ids:
@@ -685,19 +742,30 @@ class ConversationBridge:
                 model=model,
                 effort=effort,
             )
-            if res.stop_reason == "cancelled" or task_id in self._cancelled_task_ids:
-                await self.emit_task_ledger()
-                return
-            await self.coordinator.on_task_completed(task_id, res.text or "(completed)")
-            await self.emit_task_ledger()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             if task_id in self._cancelled_task_ids:
                 await self.emit_task_ledger()
                 return
+            await ack_done.wait()
+            if task_id in self._cancelled_task_ids:
+                await self.emit_task_ledger()
+                return
             await self.coordinator.on_task_failed(task_id, f"ACP job failed: {exc}")
             await self.emit_task_ledger()
+            return
+
+        if res.stop_reason == "cancelled" or task_id in self._cancelled_task_ids:
+            await self.emit_task_ledger()
+            return
+
+        await ack_done.wait()
+        if task_id in self._cancelled_task_ids:
+            await self.emit_task_ledger()
+            return
+        await self.coordinator.on_task_completed(task_id, res.text or "(completed)")
+        await self.emit_task_ledger()
 
     def _resolve_task_id(self, requested: str) -> str | None:
         tasks = self._ledger.list_for_conversation(self.conversation_id)
@@ -756,6 +824,12 @@ class ConversationBridge:
                 if await self.coordinator.check_idle_timeout():
                     self._resumption_handle = None
                     self._resumable = False
+                    self._pending_context_notes.clear()
+                    self._ledger.reconcile_reconnect(
+                        self.conversation_id,
+                        surviving_call_ids=set(),
+                        now=self._clock(),
+                    )
                     await self.emit_task_ledger()
                     await self._disconnect_live()
         except asyncio.CancelledError:

@@ -38,6 +38,7 @@ from klh_poko.live.base import (
     ModelIdleEvent,
     SchedulingMode,
     SessionResumptionEvent,
+    ToolCallCancellationEvent,
     ToolCallEvent,
     TranscriptDeltaEvent,
 )
@@ -271,15 +272,16 @@ async def test_phase1_milestone_second_command_reconnect_and_idle_delivery(tmp_p
         assert "working...done" in live2.text_contexts[0]
 
         # 6. live2 streams spoken report audio, finishes turn, client ACKs full playout -> spoken!
+        #    (epoch 1 was barge-in flush; epoch 2 was GoAway live_reconnect flush)
         live2.push(AudioDeltaEvent(pcm24k=b"\x03\x04" * (OUTPUT_FRAME_BYTES // 2)))
         live2.push(ModelIdleEvent())
         await _wait_for(lambda: len(transport.binaries) == 2)
         last_frame = decode_audio_frame(transport.binaries[-1])
-        assert last_frame.stream_epoch == 1
+        assert last_frame.stream_epoch == 2
         final_pos = last_frame.sample_pos + last_frame.sample_count
 
         await bridge.handle_playback_ack(
-            stream_epoch=1,
+            stream_epoch=2,
             played_sample_pos=final_pos,
             playback_active=False,
         )
@@ -672,3 +674,386 @@ async def test_bridge_explicit_cancel_and_guest_delegation_guard(tmp_path: Path)
         assert ledger.list_for_conversation("c-guest") == []
     finally:
         await guest_bridge.close()
+
+
+async def test_bridge_queued_tool_cancellation_prevents_job_execution(tmp_path: Path) -> None:
+    """P1 #1: ToolCallEvent immediately followed by ToolCallCancellationEvent MUST NOT run."""
+    persona = load_persona(REPO_PERSONA, env={})
+    ledger = TaskLedger()
+    live = ScriptedFakeLiveAdapter(1)
+    brain = AcpBrainManager(
+        launchers={"agy": _FakeAcpLauncher("agy", "thought_level")},
+        workspace_dir=tmp_path,
+        mcp_servers={},
+    )
+    bridge = ConversationBridge(
+        conversation_id="c-queued-cancel",
+        caller_role="owner",
+        persona=persona,
+        ledger=ledger,
+        transport=_RecordingTransport(),
+        live_factory=lambda: live,
+        brain_manager=brain,
+        idle_check_interval_seconds=60.0,
+    )
+    await bridge.start()
+    try:
+        await bridge.wake()
+        # Push both events back-to-back before yielding to the event loop.
+        live.push(
+            ToolCallEvent(
+                call_id="call-instant-cancel",
+                name="delegate_task",
+                args={"task": "should never execute"},
+            )
+        )
+        live.push(ToolCallCancellationEvent(call_ids=["call-instant-cancel"]))
+
+        # Let all background tasks settle.
+        await asyncio.sleep(0.15)
+        assert ledger.list_for_conversation("c-queued-cancel") == []
+        assert live.tool_responses == []
+        assert live.text_contexts == []
+        assert brain.active_job_ids == []
+    finally:
+        await bridge.close()
+
+
+async def test_bridge_sleep_wake_detaches_running_job_from_old_live_session(tmp_path: Path) -> None:
+    """P1 #2: Running job finishing after sleep -> wake MUST NOT send old call_id to new adapter."""
+    persona = load_persona(REPO_PERSONA, env={})
+    ledger = TaskLedger()
+    adapters: list[ScriptedFakeLiveAdapter] = []
+
+    def make_live() -> LiveVoiceAdapter:
+        inst = ScriptedFakeLiveAdapter(len(adapters) + 1)
+        adapters.append(inst)
+        return inst
+
+    brain = AcpBrainManager(
+        launchers={"agy": _FakeAcpLauncher("agy", "thought_level")},
+        workspace_dir=tmp_path,
+        mcp_servers={},
+    )
+    bridge = ConversationBridge(
+        conversation_id="c-sleep-wake",
+        caller_role="owner",
+        persona=persona,
+        ledger=ledger,
+        transport=_RecordingTransport(),
+        live_factory=make_live,
+        brain_manager=brain,
+        idle_check_interval_seconds=60.0,
+    )
+    await bridge.start()
+    try:
+        await bridge.wake()
+        live1 = adapters[0]
+        live1.push(
+            ToolCallEvent(
+                call_id="call-session-1",
+                name="delegate_task",
+                args={"task": "MODE:SLOW still running across sleep"},
+            )
+        )
+        await _wait_for(lambda: "c-sleep-wake:t-1" in brain.active_job_ids)
+
+        # Sleep and wake on a brand new Live adapter while the ACP job is still running.
+        await bridge.sleep()
+        await bridge.wake()
+        live2 = adapters[1]
+
+        # Wait for the ACP job to complete and deliver to live2.
+        await _wait_for(lambda: len(live2.text_contexts) == 1)
+        assert live2.tool_responses == []
+        assert "working...done" in live2.text_contexts[0]
+    finally:
+        await bridge.close()
+
+
+async def test_bridge_resumed_reconnect_during_report_playback_flushes_and_no_dup_terminal_reply(
+    tmp_path: Path,
+) -> None:
+    """P1 #3: Disconnect mid-report before ACK flushes client & avoids duplicate terminal reply."""
+    persona = load_persona(REPO_PERSONA, env={})
+    ledger = TaskLedger()
+    transport = _RecordingTransport()
+    adapters: list[ScriptedFakeLiveAdapter] = []
+
+    def make_live() -> LiveVoiceAdapter:
+        inst = ScriptedFakeLiveAdapter(len(adapters) + 1)
+        adapters.append(inst)
+        return inst
+
+    brain = AcpBrainManager(
+        launchers={"agy": _FakeAcpLauncher("agy", "thought_level")},
+        workspace_dir=tmp_path,
+        mcp_servers={},
+    )
+    bridge = ConversationBridge(
+        conversation_id="c-dup-terminal",
+        caller_role="owner",
+        persona=persona,
+        ledger=ledger,
+        transport=transport,
+        live_factory=make_live,
+        brain_manager=brain,
+        idle_check_interval_seconds=60.0,
+    )
+    await bridge.start()
+    try:
+        await bridge.wake()
+        live1 = adapters[0]
+        live1.push(SessionResumptionEvent(handle="resume-tok-1", resumable=True))
+        live1.push(
+            ToolCallEvent(
+                call_id="call-terminal-1",
+                name="delegate_task",
+                args={"task": "quick summary"},
+            )
+        )
+        # Wait for accepted (will_continue=True) AND terminal completed (will_continue=False).
+        await _wait_for(
+            lambda: any(
+                r["call_id"] == "call-terminal-1" and r["will_continue"] is False
+                for r in live1.tool_responses
+            )
+        )
+
+        # live1 emits report audio, then drops BEFORE the client ACKs any playback.
+        live1.push(AudioDeltaEvent(pcm24k=b"\x01\x02" * (OUTPUT_FRAME_BYTES // 2)))
+        await _wait_for(lambda: len(transport.binaries) == 1)
+        live1.push(GoAwayEvent(time_left_seconds=1.0))
+
+        await _wait_for(lambda: len(adapters) == 2 and len(adapters[1].text_contexts) == 1)
+        live2 = adapters[1]
+        assert live2.config is not None
+        assert live2.config.resumption_handle == "resume-tok-1"
+        # Resumed live2 MUST NOT receive a duplicate will_continue=False tool response!
+        assert live2.tool_responses == []
+        assert len(live2.text_contexts) == 1
+        # Client MUST have received a flush command to drop queued audio from live1.
+        assert any(
+            m.get("type") == "flush" and m.get("reason") == "live_reconnect"
+            for m in transport.texts
+        )
+    finally:
+        await bridge.close()
+
+
+async def test_bridge_delivery_transport_error_keeps_job_completed_and_retries(
+    tmp_path: Path,
+) -> None:
+    """P1 #4: Final report transport failure keeps job completed & pending for retry."""
+    persona = load_persona(REPO_PERSONA, env={})
+    ledger = TaskLedger()
+
+    class _FailFinalReportLive(ScriptedFakeLiveAdapter):
+        async def send_tool_response(
+            self,
+            *,
+            call_id: str,
+            name: str,
+            result: dict[str, Any],
+            scheduling: SchedulingMode = "WHEN_IDLE",
+            will_continue: bool | None = None,
+        ) -> None:
+            if name == "delegate_task" and will_continue is False:
+                raise ConnectionError("provider socket reset mid-report")
+            await super().send_tool_response(
+                call_id=call_id,
+                name=name,
+                result=result,
+                scheduling=scheduling,
+                will_continue=will_continue,
+            )
+
+    live = _FailFinalReportLive(1)
+    brain = AcpBrainManager(
+        launchers={"agy": _FakeAcpLauncher("agy", "thought_level")},
+        workspace_dir=tmp_path,
+        mcp_servers={},
+    )
+    bridge = ConversationBridge(
+        conversation_id="c-delivery-err",
+        caller_role="owner",
+        persona=persona,
+        ledger=ledger,
+        transport=_RecordingTransport(),
+        live_factory=lambda: live,
+        brain_manager=brain,
+        idle_check_interval_seconds=60.0,
+    )
+    await bridge.start()
+    try:
+        await bridge.wake()
+        live.push(
+            ToolCallEvent(
+                call_id="call-fail-report",
+                name="delegate_task",
+                args={"task": "summarize status"},
+            )
+        )
+        await _wait_for(
+            lambda: (
+                (rec := ledger.get("c-delivery-err", "t-1")) is not None
+                and rec.exec_status == "completed"
+                and rec.delivery_status == "pending"
+            )
+        )
+        rec = ledger.get("c-delivery-err", "t-1")
+        assert rec is not None
+        assert rec.exec_status == "completed"
+        assert rec.delivery_status == "pending"
+        assert rec.result_text is not None
+        assert bridge.coordinator.model_active is False
+
+        # Retry succeeds via fresh context once idle delivery runs again!
+        await bridge.coordinator.try_deliver_idle_reports()
+        assert len(live.text_contexts) == 1
+        assert rec.delivery_status == "speaking"
+    finally:
+        await bridge.close()
+
+
+async def test_bridge_ha_result_during_reconnect_handshake_queued_for_replacement_and_ack_order(
+    tmp_path: Path,
+) -> None:
+    """P2 #6 (HA fallback queued during handshake) & P2 #7 (accepted precedes completed)."""
+    persona = load_persona(REPO_PERSONA, env={})
+    ledger = TaskLedger()
+
+    # P2 #6: Slow HA finishes while replacement handshake is paused.
+    ha_started = asyncio.Event()
+    release_ha = asyncio.Event()
+    connect_started = asyncio.Event()
+    release_connect = asyncio.Event()
+    adapters: list[ScriptedFakeLiveAdapter] = []
+
+    class _SlowHandshakeLive(ScriptedFakeLiveAdapter):
+        async def connect(self, config: LiveSessionConfig) -> None:
+            if self.instance_id == 2:
+                connect_started.set()
+                await release_connect.wait()
+            await super().connect(config)
+
+    class _PausedHome:
+        async def execute_home_control(
+            self,
+            args: dict[str, Any],
+            *,
+            config: PersonaConfig,
+            caller_role: CallerRole,
+        ) -> dict[str, Any]:
+            ha_started.set()
+            await release_ha.wait()
+            return {"ok": True, "entity_id": "light.kitchen_ceiling", "service": "light.turn_off"}
+
+    def make_live() -> LiveVoiceAdapter:
+        inst = _SlowHandshakeLive(len(adapters) + 1)
+        adapters.append(inst)
+        return inst
+
+    bridge = ConversationBridge(
+        conversation_id="c-ha-handshake",
+        caller_role="owner",
+        persona=persona,
+        ledger=ledger,
+        transport=_RecordingTransport(),
+        live_factory=make_live,
+        home_executor=_PausedHome(),
+        idle_check_interval_seconds=60.0,
+    )
+    await bridge.start()
+    try:
+        await bridge.wake()
+        live1 = adapters[0]
+        live1.push(
+            ToolCallEvent(
+                call_id="ha-mid-reconn",
+                name="home_control",
+                args={"domain": "light", "action": "turn_off", "area": "廚房"},
+            )
+        )
+        await asyncio.wait_for(ha_started.wait(), timeout=2.0)
+
+        # Trigger GoAway -> replacement connect pauses at handshake (self._live is None).
+        live1.push(GoAwayEvent(time_left_seconds=1.0))
+        await asyncio.wait_for(connect_started.wait(), timeout=2.0)
+
+        # Complete HA call while self._live is None during reconnect handshake.
+        release_ha.set()
+        await _wait_for(lambda: len(bridge._pending_context_notes) == 1)
+
+        # Release replacement handshake -> queued HA confirmation MUST be delivered to live2!
+        release_connect.set()
+        await _wait_for(lambda: len(adapters) == 2 and len(adapters[1].text_contexts) == 1)
+        assert "light.kitchen_ceiling" in adapters[1].text_contexts[0]
+    finally:
+        await bridge.close()
+
+    # P2 #7: Fast ACP job finishes while interim accepted (will_continue=True) is still in flight.
+    ack_entered = asyncio.Event()
+    release_ack = asyncio.Event()
+
+    class _OrderCheckLive(ScriptedFakeLiveAdapter):
+        async def send_tool_response(
+            self,
+            *,
+            call_id: str,
+            name: str,
+            result: dict[str, Any],
+            scheduling: SchedulingMode = "WHEN_IDLE",
+            will_continue: bool | None = None,
+        ) -> None:
+            if name == "delegate_task" and will_continue is True:
+                ack_entered.set()
+                await release_ack.wait()
+            await super().send_tool_response(
+                call_id=call_id,
+                name=name,
+                result=result,
+                scheduling=scheduling,
+                will_continue=will_continue,
+            )
+
+    order_live = _OrderCheckLive(1)
+    brain = AcpBrainManager(
+        launchers={"agy": _FakeAcpLauncher("agy", "thought_level")},
+        workspace_dir=tmp_path,
+        mcp_servers={},
+    )
+    order_bridge = ConversationBridge(
+        conversation_id="c-ack-order",
+        caller_role="owner",
+        persona=persona,
+        ledger=ledger,
+        transport=_RecordingTransport(),
+        live_factory=lambda: order_live,
+        brain_manager=brain,
+        idle_check_interval_seconds=60.0,
+    )
+    await order_bridge.start()
+    try:
+        await order_bridge.wake()
+        order_live.push(
+            ToolCallEvent(
+                call_id="call-fast-order",
+                name="delegate_task",
+                args={"task": "instant answer"},
+            )
+        )
+        await asyncio.wait_for(ack_entered.wait(), timeout=2.0)
+        # Give fast fake ACP agent time to finish while interim ack is still blocked.
+        await asyncio.sleep(0.25)
+        # Terminal will_continue=False MUST NOT have been sent before interim accepted!
+        assert order_live.tool_responses == []
+
+        release_ack.set()
+        await _wait_for(lambda: len(order_live.tool_responses) == 2)
+        assert order_live.tool_responses[0]["result"]["status"] == "accepted"
+        assert order_live.tool_responses[0]["will_continue"] is True
+        assert order_live.tool_responses[1]["result"]["status"] == "completed"
+        assert order_live.tool_responses[1]["will_continue"] is False
+    finally:
+        await order_bridge.close()

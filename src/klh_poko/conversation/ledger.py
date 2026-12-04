@@ -154,6 +154,16 @@ class TaskLedger:
             and r.delivery_status == "retained_in_console"
         ]
 
+    def detach_call_id(self, conversation_id: str, task_id: str, now: float) -> None:
+        """Detach a consumed provider_call_id so retries use fresh context."""
+        record = self.get(conversation_id, task_id)
+        if record is None or record.provider_call_id is None:
+            return
+        self._by_call_id.pop((conversation_id, record.provider_call_id), None)
+        record.provider_call_id = None
+        record.needs_fresh_context_delivery = True
+        record.updated_at = now
+
     def reconcile_reconnect(
         self,
         conversation_id: str,
