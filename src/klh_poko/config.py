@@ -48,7 +48,7 @@ class BrainConfig(BaseModel):
 
 class HomeConfig(BaseModel):
     mode: Literal["assist_mcp", "rest"] = "assist_mcp"
-    mcp_path: str = "/api/mcp"
+    mcp_path: str = "/api/mcp/assist"
     allowlisted_domains: list[str] = Field(
         default_factory=lambda: ["light", "switch", "scene", "climate", "media_player"]
     )
@@ -147,6 +147,25 @@ class ServerSettings(BaseSettings):
 
     ha_url: str = ""
     ha_token: str = ""
+    ha_mcp_url: str = ""
+    ha_mcp_token: str = ""
+    hindsight_mcp_url: str = ""
+
+    def build_persona_env(self) -> dict[str, str]:
+        """Build persona interpolation env using ``ServerSettings`` as the single source."""
+        merged = dict(os.environ)
+        for key, value in (
+            ("HA_URL", self.ha_url),
+            ("HA_TOKEN", self.ha_token),
+            ("HA_MCP_URL", self.ha_mcp_url),
+            ("HA_MCP_TOKEN", self.ha_mcp_token),
+            ("HINDSIGHT_MCP_URL", self.hindsight_mcp_url),
+        ):
+            if value:
+                merged[key] = value
+            else:
+                merged.pop(key, None)
+        return merged
 
     @property
     def resolved_workspace_dir(self) -> Path:
@@ -169,6 +188,21 @@ def _interpolate_env(value: Any, env: dict[str, str]) -> Any:
     if isinstance(value, dict):
         return {k: _interpolate_env(v, env) for k, v in value.items()}
     return value
+
+
+def _interpolate_headers(raw_headers: dict[str, Any], env: dict[str, str]) -> dict[str, str]:
+    """Interpolate header templates and omit headers whose referenced env vars are empty."""
+    resolved: dict[str, str] = {}
+    for key, val in raw_headers.items():
+        if not isinstance(val, str):
+            continue
+        referenced = _ENV_VAR_RE.findall(val)
+        if referenced and any(not env.get(var, "").strip() for var in referenced):
+            continue
+        interpolated = _ENV_VAR_RE.sub(lambda m: env.get(m.group(1), ""), val).strip()
+        if interpolated:
+            resolved[str(key)] = interpolated
+    return resolved
 
 
 def load_persona(
@@ -198,9 +232,17 @@ def load_persona(
     mcp_path = root / "mcp.json"
     if mcp_path.exists():
         raw_mcp = json.loads(mcp_path.read_text(encoding="utf-8"))
-        interpolated = _interpolate_env(raw_mcp.get("mcpServers", {}), effective_env)
-        for name, entry_data in interpolated.items():
-            mcp_servers[name] = McpServerEntry.model_validate(entry_data)
+        raw_servers = raw_mcp.get("mcpServers", {})
+        if isinstance(raw_servers, dict):
+            for name, raw_entry in raw_servers.items():
+                if not isinstance(raw_entry, dict):
+                    continue
+                entry_copy = dict(raw_entry)
+                raw_headers = entry_copy.pop("headers", None)
+                interpolated = _interpolate_env(entry_copy, effective_env)
+                if isinstance(raw_headers, dict):
+                    interpolated["headers"] = _interpolate_headers(raw_headers, effective_env)
+                mcp_servers[name] = McpServerEntry.model_validate(interpolated)
 
     skills_candidate = root / "skills"
     skills_dir = skills_candidate if skills_candidate.is_dir() else None

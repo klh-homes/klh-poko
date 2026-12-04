@@ -329,8 +329,21 @@ class ConversationBridge:
         if override.brain_effort is not None:
             self._brain_effort = override.brain_effort
         if override.simulated_role is not None and self._authenticated_role == "owner":
+            previous_role = self.coordinator.caller_role
             self.coordinator.caller_role = override.simulated_role
             await self.emit_state(self.coordinator.snapshot_state())
+            if (
+                override.simulated_role != previous_role
+                and self.coordinator.awake
+                and self._live is not None
+                and self._live_factory is not None
+            ):
+                # Refresh the Live session immediately so the provider's tool declarations
+                # and active Assist MCP tool set reflect the updated role without waiting
+                # for a manual reconnect.
+                self._resumption_handle = None
+                self._resumable = False
+                await self._reconnect_live()
 
     # --- Live Provider Connection & Event Loop ---
 
@@ -366,6 +379,14 @@ class ConversationBridge:
                 caller_role=self.coordinator.caller_role,
             )
             self._active_assist_mcp_tools = {t.name for t in home_tools}
+            if self._home_assist_mcp_executor.last_discovery_error:
+                await self._safe_send_json(
+                    TranscriptEvent(
+                        role="system",
+                        text=self._home_assist_mcp_executor.last_discovery_error,
+                        final=True,
+                    ).model_dump_json()
+                )
         else:
             self._active_assist_mcp_tools = set()
         adapter = self._live_factory()

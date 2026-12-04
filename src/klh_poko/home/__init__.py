@@ -3,6 +3,7 @@
 from klh_poko.home.ha_assist_mcp import (
     HomeAssistantAssistMcpClient,
     HomeAssistMcpExecutor,
+    canonical_assist_tool_name,
     guard_assist_mcp_args_for_role,
     is_assist_mcp_tool_allowed_for_role,
     sanitize_mcp_schema_for_live,
@@ -25,6 +26,7 @@ __all__ = [
     "HomeControlExecutor",
     "UnconfiguredHomeExecutor",
     "build_live_tool_declarations",
+    "canonical_assist_tool_name",
     "guard_assist_mcp_args_for_role",
     "is_assist_mcp_tool_allowed_for_role",
     "is_entity_allowed",

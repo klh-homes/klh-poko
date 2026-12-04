@@ -29,10 +29,11 @@ brain:
 
 home:
   # Fast-brain smart-home backend:
-  #   "assist_mcp" = Home Assistant native /api/mcp (Assist Device Control + GetLiveContext)
+  #   "assist_mcp" = Home Assistant native /api/mcp/assist (Assist-only, no admin required;
+  #                  override to /api/mcp on older HA builds if needed)
   #   "rest"       = Legacy single home_control REST wrapper
   mode: assist_mcp
-  mcp_path: /api/mcp
+  mcp_path: /api/mcp/assist
   allowlisted_domains:
     - light
     - switch

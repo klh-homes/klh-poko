@@ -153,7 +153,7 @@ def create_app(
             f"(127.0.0.1 / localhost / ::1), got {cfg.poko_host!r}"
         )
 
-    loaded_persona = persona or load_persona(cfg.poko_persona_dir)
+    loaded_persona = persona or load_persona(cfg.poko_persona_dir, env=cfg.build_persona_env())
     workspace_dir = build_workspace_view(loaded_persona, cfg.resolved_workspace_dir)
     web_dir = resolve_web_dir(cfg.poko_web_dir)
 
@@ -257,6 +257,11 @@ def create_app(
             "ha_configured": (
                 effective_home_assist_mcp is not None
                 or not isinstance(effective_home, UnconfiguredHomeExecutor)
+            ),
+            "ha_discovery_error": (
+                effective_home_assist_mcp.last_discovery_error
+                if effective_home_assist_mcp is not None
+                else None
             ),
             "console_mounted": web_dir is not None,
         }

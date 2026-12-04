@@ -1,12 +1,13 @@
-"""Async Streamable HTTP MCP client for Home Assistant's native ``/api/mcp`` Assist server.
+"""Async Streamable HTTP MCP client for Home Assistant's native Assist ``/api/mcp`` server.
 
-Exposes Home Assistant's built-in Assist tools (``GetLiveContext``, ``HassTurnOn``,
-``HassLightSet``, ``HassClimateSetTemperature``, etc.) directly to Poko's fast Live
-voice model, while preserving Poko's Owner/Guest role guardrails.
+Exposes Home Assistant's built-in Assist tools (both HA 2026+ namespaced names such as
+``homeassistant__GetLiveContext`` / ``intent__HassTurnOn`` and bare Assist names) directly
+to Poko's fast Live voice model, while preserving Poko's Owner/Guest role guardrails.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import Callable
@@ -26,7 +27,7 @@ RESERVED_LIVE_TOOL_NAMES = frozenset(
     {"delegate_task", "cancel_task", "check_task_status", "home_control"}
 )
 
-# Read-only HA Assist MCP tools safe for both Owner and Guest callers.
+# Read-only HA Assist MCP canonical tools safe for both Owner and Guest callers.
 GUEST_READONLY_ASSIST_TOOLS = frozenset(
     {
         "GetLiveContext",
@@ -37,7 +38,7 @@ GUEST_READONLY_ASSIST_TOOLS = frozenset(
     }
 )
 
-# Domain-bound HA Assist MCP tools allowed for Guests when that domain is allowlisted.
+# Single-domain HA Assist MCP canonical tools allowed for Guests when that domain is allowlisted.
 ASSIST_TOOL_IMPLIED_DOMAIN: dict[str, str] = {
     "HassLightSet": "light",
     "HassClimateSetTemperature": "climate",
@@ -50,18 +51,26 @@ ASSIST_TOOL_IMPLIED_DOMAIN: dict[str, str] = {
     "HassMediaSearchAndPlay": "media_player",
     "HassOpenCover": "cover",
     "HassCloseCover": "cover",
-    "HassSetPosition": "cover",
     "HassFanSetSpeed": "fan",
 }
 
-# Generic multi-domain Assist tools whose ``domain`` argument must be constrained for Guests.
-GENERIC_DOMAIN_ASSIST_TOOLS = frozenset({"HassTurnOn", "HassTurnOff", "HassToggle"})
+# Multi-domain Assist canonical tools whose ``domain`` argument must be constrained for Guests.
+# ``None`` means any guest-allowlisted domain; a frozenset intersects with guest domains.
+MULTI_DOMAIN_ASSIST_TOOL_DOMAINS: dict[str, frozenset[str] | None] = {
+    "HassTurnOn": None,
+    "HassTurnOff": None,
+    "HassToggle": None,
+    "HassSetPosition": frozenset({"cover", "valve"}),
+}
 
 _ALLOWED_SCHEMA_TYPES = frozenset({"object", "string", "number", "integer", "boolean", "array"})
 
 
 class HomeAssistMcpExecutor(Protocol):
     """Protocol for fast-brain HA native Assist MCP tool discovery and execution."""
+
+    @property
+    def last_discovery_error(self) -> str | None: ...
 
     async def list_tools(
         self,
@@ -79,6 +88,33 @@ class HomeAssistMcpExecutor(Protocol):
         config: PersonaConfig,
         caller_role: CallerRole,
     ) -> dict[str, Any]: ...
+
+
+def canonical_assist_tool_name(name: str) -> str | None:
+    """Map trusted HA native Assist MCP tool names to their canonical Assist name.
+
+    Supports both HA 2026+ namespaced names (``homeassistant__GetLiveContext``,
+    ``intent__HassTurnOn``, etc.) and bare Assist names (``GetLiveContext``, ``HassTurnOn``).
+    Rejects reserved Poko names and unknown/non-Assist namespaces so admin or custom LLM
+    APIs on a multi-API ``/api/mcp`` endpoint are never accidentally exposed on Live.
+    """
+    cleaned = name.strip()
+    if not cleaned or cleaned in RESERVED_LIVE_TOOL_NAMES:
+        return None
+
+    if "__" in cleaned:
+        namespace, _, local = cleaned.partition("__")
+        if not local or "__" in local:
+            return None
+        if namespace == "homeassistant" and local == "GetLiveContext":
+            return "GetLiveContext"
+        if namespace == "intent" and local.startswith("Hass"):
+            return local
+        return None
+
+    if cleaned == "GetLiveContext" or cleaned.startswith("Hass"):
+        return cleaned
+    return None
 
 
 def sanitize_mcp_schema_for_live(
@@ -102,12 +138,15 @@ def sanitize_mcp_schema_for_live(
         ref_key = ref.rsplit("/", 1)[-1]
         resolved = effective_defs.get(ref_key)
         if isinstance(resolved, dict):
-            schema = resolved
+            merged = dict(resolved)
+            if "description" in schema and "description" not in merged:
+                merged["description"] = schema["description"]
+            schema = merged
 
-    nullable = False
     for union_key in ("anyOf", "oneOf"):
         variants = schema.get(union_key)
         if isinstance(variants, list):
+            nullable = False
             non_null: list[dict[str, Any]] = []
             for item in variants:
                 if isinstance(item, dict) and item.get("type") == "null":
@@ -118,9 +157,17 @@ def sanitize_mcp_schema_for_live(
                 chosen = dict(non_null[0])
                 if "description" in schema and "description" not in chosen:
                     chosen["description"] = schema["description"]
-                schema = chosen
+                result = sanitize_mcp_schema_for_live(
+                    chosen,
+                    defs=effective_defs,
+                    depth=depth + 1,
+                )
+                if nullable:
+                    result["nullable"] = True
+                return result
             break
 
+    nullable = False
     raw_type = schema.get("type")
     if isinstance(raw_type, list):
         non_null_types = [t for t in raw_type if t != "null"]
@@ -180,6 +227,18 @@ def sanitize_mcp_schema_for_live(
     return out
 
 
+def _effective_guest_domains_for_tool(
+    canonical_name: str,
+    *,
+    config: PersonaConfig,
+) -> list[str]:
+    guest_domains = list(config.permissions.guest_allowlisted_domains)
+    tool_scope = MULTI_DOMAIN_ASSIST_TOOL_DOMAINS.get(canonical_name)
+    if tool_scope is None:
+        return guest_domains
+    return [d for d in guest_domains if d in tool_scope]
+
+
 def is_assist_mcp_tool_allowed_for_role(
     name: str,
     *,
@@ -187,21 +246,27 @@ def is_assist_mcp_tool_allowed_for_role(
     caller_role: CallerRole,
 ) -> bool:
     """Return True if ``caller_role`` may see and invoke HA native Assist MCP tool ``name``."""
-    if name in RESERVED_LIVE_TOOL_NAMES:
+    canonical = canonical_assist_tool_name(name)
+    if canonical is None:
         return False
+
+    if config.home.allowlisted_entities and canonical not in GUEST_READONLY_ASSIST_TOOLS:
+        # HA Assist MCP resolves entities by exposed names/areas and cannot enforce a
+        # Poko-side entity_id allowlist; hide mutating Assist tools rather than bypassing it.
+        return False
+
     if caller_role == "owner":
         return True
 
-    if name in GUEST_READONLY_ASSIST_TOOLS:
+    if canonical in GUEST_READONLY_ASSIST_TOOLS:
         return True
 
-    guest_domains = set(config.permissions.guest_allowlisted_domains)
-    if name in GENERIC_DOMAIN_ASSIST_TOOLS:
-        return bool(guest_domains)
+    if canonical in MULTI_DOMAIN_ASSIST_TOOL_DOMAINS:
+        return bool(_effective_guest_domains_for_tool(canonical, config=config))
 
-    implied_domain = ASSIST_TOOL_IMPLIED_DOMAIN.get(name)
+    implied_domain = ASSIST_TOOL_IMPLIED_DOMAIN.get(canonical)
     if implied_domain is not None:
-        return implied_domain in guest_domains
+        return implied_domain in set(config.permissions.guest_allowlisted_domains)
 
     return False
 
@@ -217,20 +282,31 @@ def guard_assist_mcp_args_for_role(
 
     Returns ``(safe_args, None)`` when allowed, or ``(None, error_message)`` when denied.
     """
+    canonical = canonical_assist_tool_name(name)
+    if canonical is None:
+        return None, f"HA Assist MCP tool '{name}' is not in an allowed Assist namespace"
+
+    if config.home.allowlisted_entities and canonical not in GUEST_READONLY_ASSIST_TOOLS:
+        return (
+            None,
+            "home.allowlisted_entities is configured, which HA Assist MCP cannot enforce; "
+            "switch home.mode to 'rest' or clear allowlisted_entities to use HA Assist exposure",
+        )
+
     if not is_assist_mcp_tool_allowed_for_role(name, config=config, caller_role=caller_role):
         return None, f"HA Assist MCP tool '{name}' is not permitted for role '{caller_role}'"
 
-    if caller_role == "owner" or name not in GENERIC_DOMAIN_ASSIST_TOOLS:
+    if caller_role == "owner" or canonical not in MULTI_DOMAIN_ASSIST_TOOL_DOMAINS:
         return dict(args), None
 
-    guest_domains = list(config.permissions.guest_allowlisted_domains)
-    guest_domain_set = set(guest_domains)
+    effective_domains = _effective_guest_domains_for_tool(canonical, config=config)
+    effective_domain_set = set(effective_domains)
     safe_args = dict(args)
     raw_domain = safe_args.get("domain")
 
     if raw_domain is None or raw_domain == "" or raw_domain == []:
-        # Constrain HA Assist matching strictly to guest-allowlisted domains.
-        safe_args["domain"] = guest_domains
+        # Constrain HA Assist matching strictly to permitted guest domains for this tool.
+        safe_args["domain"] = effective_domains
         return safe_args, None
 
     requested_domains = (
@@ -239,45 +315,75 @@ def guard_assist_mcp_args_for_role(
         else [str(raw_domain).strip()]
     )
     if not requested_domains:
-        safe_args["domain"] = guest_domains
+        safe_args["domain"] = effective_domains
         return safe_args, None
 
-    disallowed = [d for d in requested_domains if d not in guest_domain_set]
+    disallowed = [d for d in requested_domains if d not in effective_domain_set]
     if disallowed:
         return (
             None,
-            f"Domain(s) {disallowed} are not allowlisted for role '{caller_role}'",
+            f"Domain(s) {disallowed} are not allowlisted for role '{caller_role}' on '{name}'",
         )
     return safe_args, None
 
 
+def _is_matching_rpc_envelope(payload: Any, *, expected_id: int) -> bool:
+    return (
+        isinstance(payload, dict)
+        and payload.get("id") == expected_id
+        and ("result" in payload or "error" in payload)
+    )
+
+
 def _parse_mcp_response_body(resp: httpx.Response, *, expected_id: int) -> dict[str, Any]:
-    """Parse either ``application/json`` or ``text/event-stream`` Streamable HTTP responses."""
+    """Parse either ``application/json`` or ``text/event-stream`` Streamable HTTP responses.
+
+    Assembles complete multi-line SSE events and requires an exact matching JSON-RPC ``id``
+    carrying a ``result`` or ``error`` envelope.
+    """
     content_type = resp.headers.get("content-type", "").lower()
     if "text/event-stream" in content_type:
-        last_payload: dict[str, Any] | None = None
-        for line in resp.text.splitlines():
-            stripped = line.strip()
-            if not stripped.startswith("data:"):
-                continue
-            raw_data = stripped[5:].strip()
+        data_lines: list[str] = []
+
+        def _try_event(lines: list[str]) -> dict[str, Any] | None:
+            if not lines:
+                return None
+            raw_data = "\n".join(lines).strip()
             if not raw_data or raw_data == "[DONE]":
-                continue
+                return None
             try:
                 parsed = json.loads(raw_data)
             except json.JSONDecodeError:
+                return None
+            if _is_matching_rpc_envelope(parsed, expected_id=expected_id):
+                return parsed
+            return None
+
+        for line in resp.text.splitlines():
+            if line == "":
+                matched = _try_event(data_lines)
+                data_lines.clear()
+                if matched is not None:
+                    return matched
                 continue
-            if isinstance(parsed, dict):
-                last_payload = parsed
-                if parsed.get("id") == expected_id:
-                    return parsed
-        if last_payload is not None:
-            return last_payload
-        raise ValueError("Empty SSE response from HA MCP server")
+            if line.startswith(":"):
+                continue
+            if line.startswith("data:"):
+                val = line[5:]
+                if val.startswith(" "):
+                    val = val[1:]
+                data_lines.append(val)
+
+        matched = _try_event(data_lines)
+        if matched is not None:
+            return matched
+        raise ValueError(f"No matching JSON-RPC response (id={expected_id}) in SSE stream")
 
     parsed_json = resp.json()
-    if not isinstance(parsed_json, dict):
-        raise ValueError("Expected JSON-RPC object from HA MCP server")
+    if not _is_matching_rpc_envelope(parsed_json, expected_id=expected_id):
+        raise ValueError(
+            f"Expected JSON-RPC result/error envelope with id={expected_id} from HA MCP server"
+        )
     return parsed_json
 
 
@@ -304,14 +410,14 @@ def _extract_tool_call_result(result: dict[str, Any]) -> Any:
 
 
 class HomeAssistantAssistMcpClient:
-    """Async Streamable HTTP client for Home Assistant's native Assist ``/api/mcp`` server."""
+    """Async Streamable HTTP client for HA's native Assist ``/api/mcp/assist`` server."""
 
     def __init__(
         self,
         *,
         base_url: str,
         token: str,
-        mcp_path: str = "/api/mcp",
+        mcp_path: str = "/api/mcp/assist",
         timeout_seconds: float = 10.0,
         cache_ttl_seconds: float = 300.0,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -340,8 +446,15 @@ class HomeAssistantAssistMcpClient:
         self._req_id = 0
         self._session_id: str | None = None
         self._initialized = False
+        self._init_lock = asyncio.Lock()
+        self._refresh_lock = asyncio.Lock()
         self._cached_raw_tools: list[dict[str, Any]] = []
         self._cached_at: float | None = None
+        self._last_discovery_error: str | None = None
+
+    @property
+    def last_discovery_error(self) -> str | None:
+        return self._last_discovery_error
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -350,10 +463,10 @@ class HomeAssistantAssistMcpClient:
         self._req_id += 1
         return self._req_id
 
-    def _request_headers(self) -> dict[str, str]:
+    def _request_headers(self, session_id: str | None) -> dict[str, str]:
         headers = dict(self._headers)
-        if self._session_id:
-            headers["Mcp-Session-Id"] = self._session_id
+        if session_id:
+            headers["Mcp-Session-Id"] = session_id
         return headers
 
     async def _post_rpc(
@@ -364,6 +477,7 @@ class HomeAssistantAssistMcpClient:
         allow_reinit: bool = True,
     ) -> dict[str, Any]:
         req_id = self._next_id()
+        used_session_id = self._session_id
         payload = {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -372,13 +486,16 @@ class HomeAssistantAssistMcpClient:
         }
         resp = await self._client.post(
             self._endpoint,
-            headers=self._request_headers(),
+            headers=self._request_headers(used_session_id),
             json=payload,
         )
-        if resp.status_code in (400, 404) and self._session_id is not None and allow_reinit:
-            # Stale MCP session on HA restart; re-initialize once and retry.
-            self._session_id = None
-            self._initialized = False
+        # Per MCP Streamable HTTP spec, HTTP 404 with a previously issued Mcp-Session-Id
+        # indicates an expired session. Never retry arbitrary 400 validation errors.
+        if resp.status_code == 404 and used_session_id is not None and allow_reinit:
+            async with self._init_lock:
+                if self._session_id == used_session_id:
+                    self._session_id = None
+                    self._initialized = False
             await self._ensure_initialized()
             return await self._post_rpc(method, params, allow_reinit=False)
 
@@ -398,22 +515,25 @@ class HomeAssistantAssistMcpClient:
     async def _ensure_initialized(self) -> None:
         if self._initialized:
             return
-        await self._post_rpc(
-            "initialize",
-            {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "klh-poko", "version": __version__},
-            },
-            allow_reinit=False,
-        )
-        # MCP lifecycle notification (ignore non-fatal status variations across server builds).
-        await self._client.post(
-            self._endpoint,
-            headers=self._request_headers(),
-            json={"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
-        )
-        self._initialized = True
+        async with self._init_lock:
+            if self._initialized:
+                return
+            await self._post_rpc(
+                "initialize",
+                {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "klh-poko", "version": __version__},
+                },
+                allow_reinit=False,
+            )
+            notif_resp = await self._client.post(
+                self._endpoint,
+                headers=self._request_headers(self._session_id),
+                json={"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+            )
+            notif_resp.raise_for_status()
+            self._initialized = True
 
     async def _fetch_raw_tools(self, *, force_refresh: bool = False) -> list[dict[str, Any]]:
         now = self._clock()
@@ -424,15 +544,25 @@ class HomeAssistantAssistMcpClient:
         ):
             return list(self._cached_raw_tools)
 
-        await self._ensure_initialized()
-        result = await self._post_rpc("tools/list", {})
-        raw_tools = result.get("tools")
-        parsed = (
-            [t for t in raw_tools if isinstance(t, dict)] if isinstance(raw_tools, list) else []
-        )
-        self._cached_raw_tools = parsed
-        self._cached_at = now
-        return list(parsed)
+        async with self._refresh_lock:
+            now = self._clock()
+            if (
+                not force_refresh
+                and self._cached_at is not None
+                and (now - self._cached_at) < self._cache_ttl_seconds
+            ):
+                return list(self._cached_raw_tools)
+
+            await self._ensure_initialized()
+            result = await self._post_rpc("tools/list", {})
+            raw_tools = result.get("tools")
+            parsed = (
+                [t for t in raw_tools if isinstance(t, dict)] if isinstance(raw_tools, list) else []
+            )
+            self._cached_raw_tools = parsed
+            self._cached_at = now
+            self._last_discovery_error = None
+            return list(parsed)
 
     async def list_tools(
         self,
@@ -441,11 +571,12 @@ class HomeAssistantAssistMcpClient:
         caller_role: CallerRole,
         force_refresh: bool = False,
     ) -> list[ToolDeclaration]:
-        """Discover HA native MCP tools, sanitized for Live and filtered by ``caller_role``."""
+        """Discover HA native Assist MCP tools, sanitized for Live and filtered by role."""
         try:
             raw_tools = await self._fetch_raw_tools(force_refresh=force_refresh)
-        except Exception:
-            # Never break Live voice wake if HA is momentarily unreachable; fall back to cache.
+        except Exception as exc:
+            # Surface failure clearly while keeping Live voice wake operational.
+            self._last_discovery_error = f"HA Assist MCP discovery failed: {exc}"
             raw_tools = list(self._cached_raw_tools)
 
         declarations: list[ToolDeclaration] = []
@@ -480,7 +611,7 @@ class HomeAssistantAssistMcpClient:
         config: PersonaConfig,
         caller_role: CallerRole,
     ) -> dict[str, Any]:
-        """Invoke a Home Assistant native MCP tool with role-scoped guardrails."""
+        """Invoke a Home Assistant native Assist MCP tool with role-scoped guardrails."""
         safe_args, error = guard_assist_mcp_args_for_role(
             name,
             args,
@@ -497,7 +628,7 @@ class HomeAssistantAssistMcpClient:
                 {"name": name, "arguments": safe_args},
             )
         except Exception as exc:
-            return {"ok": False, "tool": name, "error": f"HA MCP tool call failed: {exc}"}
+            return {"ok": False, "tool": name, "error": f"HA Assist MCP tool call failed: {exc}"}
 
         is_error = bool(result.get("isError", False))
         extracted = _extract_tool_call_result(result)
