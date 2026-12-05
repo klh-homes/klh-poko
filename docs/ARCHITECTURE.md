@@ -61,7 +61,13 @@ A satellite registers with `hello(mode="standby")` and sends `wake_detected` on 
 
 Every audio connection carries `caller_role` (`owner` | `guest`):
 - Authenticated Web Console (`POKO_OWNER_TOKEN` → HttpOnly Cookie) runs as `owner`.
-- Shared-room satellites authenticate with a guest token and use the guest HA allowlist. Optional local speaker verification for owner access is a Phase 4 proposal.
+- Shared-room satellites authenticate with a guest token and use the guest HA allowlist. Phase 4 requires local speaker identification. The server continues to enforce tool permissions independently of the speaker match.
+
+### Phase 4 speaker identification
+
+Phase 4 is complete only after the installed Raspberry Pi 5 and conference speakerphone can identify Kirin and Lesley and return **unknown** for an unrecognized or uncertain voice. The proposed implementation uses a pretrained sherpa-onnx speaker embedding model on the Pi. Each person enrolls with several short phrases. On each spoken command, the satellite compares the utterance to the enrolled voices. A short, overlapping or ambiguous sample can return unknown. The next speaker in the conversation gets a fresh decision.
+
+For room acceptance, record correct matches, wrong-person matches and unknown results at the usual speaking distance. Include a visitor, a speaker change during a conversation, TV dialogue and a recording of an enrolled speaker. Review the results before deciding which actions, if any, can use a voice match for authorization. A match alone leaves the satellite's guest permissions in place.
 
 ## Rollout Phases
 
@@ -71,6 +77,6 @@ Every audio connection carries `caller_role` (`owner` | `guest`):
 | 1 | Talk to Gemini Live in the Web Console, use allowlisted HA tools, and continue speaking while an agy job runs. Reconnect and deliver the job result when idle. | Delivered. [Bridge contract tests](../tests/contract/test_live_bridge_contract.py) |
 | 2 | Add Codex ACP, model and effort selection, cancellation, HA delegation, skills and shared household memory. Speak each retained result on wake and mark it delivered after its playback acknowledgement. | Delivered. [Production acceptance record](PHASE_3_HANDOFF.md#已交付的基準) |
 | 3 | Wake and sleep in one room (3A), train Hey Poko (3B), coordinate multiple rooms (3C), and balance new Live sessions across two Gemini projects by token usage (3D). | 3A software released, room acceptance pending. 3B–3D planned. [Handoff and acceptance criteria](PHASE_3_HANDOFF.md) |
-| 4 | Install the Raspberry Pi 5 and USB conference speakerphone permanently and verify audio, resource use and reliability over extended operation. Speaker verification is optional. HA automations can add speaker ducking at wake if needed. | Planned. The released satellite can already be used for the 3A room test. [Satellite setup](../satellite/README.md) |
+| 4 | Install the Raspberry Pi 5 and USB conference speakerphone permanently, verify audio, resource use and reliability over extended operation, and deliver local speaker identification. HA automations can add speaker ducking at wake if needed. | Planned. Requires [speaker identification and room acceptance](#phase-4-speaker-identification). The released satellite can already be used for the 3A room test. [Satellite setup](../satellite/README.md) |
 
 The OpenAI Live adapter is deferred. Gemini is the voice provider for Phase 3.

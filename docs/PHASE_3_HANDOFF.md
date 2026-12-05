@@ -1,6 +1,6 @@
 # Poko Phase 3 交接
 
-**下一步是在單一房間驗收 3A。** 用 Linux 筆電和 USB 會議喇叭就能開始。先用已發布的 Hey Jarvis 建立收音、播音與休眠的基準，再用同一套測試驗收 Hey Poko。永久安裝 Raspberry Pi 5、長時間運轉測試與選配聲紋辨識留到 Phase 4。
+**下一步是在單一房間驗收 3A。** 用 Linux 筆電和 USB 會議喇叭就能開始。先用已發布的 Hey Jarvis 建立收音、播音與休眠的基準，再用同一套測試驗收 Hey Poko。Phase 4 必須完成 Raspberry Pi 5 永久安裝、長時間運轉測試，以及在實際房間逐句辨認 Kirin、Lesley 或無法確認的說話者。[Phase 4 聲紋驗收條件](ARCHITECTURE.md#phase-4-speaker-identification)
 
 | 階段 | 交接時的狀態（v0.1.0） | 完成條件 |
 | --- | --- | --- |
