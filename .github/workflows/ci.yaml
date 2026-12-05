@@ -22,8 +22,8 @@ jobs:
 
       - name: Lint & format check (ruff)
         run: |
-          uv run ruff check src tests
-          uv run ruff format --check src tests
+          uv run ruff check src tests satellite/record.py
+          uv run ruff format --check src tests satellite/record.py
 
       - name: Typecheck (pyright)
         run: uv run pyright

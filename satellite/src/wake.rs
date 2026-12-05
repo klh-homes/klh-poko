@@ -1,9 +1,11 @@
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ort::{session::Session, value::TensorRef};
 
 use crate::protocol::MicFrame;
+
+pub const DEFAULT_MODEL: &str = "hey_jarvis_v0.1.onnx";
 
 // The three openWakeWord model inputs are PCM, 76 mel frames and 16 embeddings.
 pub struct WakeDetector {
@@ -17,13 +19,14 @@ pub struct WakeDetector {
     windows: usize,
 }
 
-fn load(dir: &Path, name: &str) -> Result<Session> {
+fn load(path: &Path) -> Result<Session> {
     Ok(Session::builder()?
         .with_intra_threads(1)
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .with_inter_threads(1)
         .map_err(|e| anyhow::anyhow!("{e}"))?
-        .commit_from_file(dir.join(name))?)
+        .commit_from_file(path)
+        .with_context(|| format!("loading ONNX model {}", path.display()))?)
 }
 
 fn run(model: &mut Session, shape: &[usize], data: &[f32]) -> Result<Vec<f32>> {
@@ -44,18 +47,20 @@ fn append(history: &mut [f32], update: &[f32]) -> Result<()> {
 }
 
 impl WakeDetector {
-    pub fn load(dir: &Path) -> Result<Self> {
+    pub fn load(dir: &Path, classifier: &Path) -> Result<Self> {
         let mut detector = Self {
-            mel: load(dir, "melspectrogram.onnx")?,
-            embedding: load(dir, "embedding_model.onnx")?,
-            classifier: load(dir, "hey_jarvis_v0.1.onnx")?,
+            mel: load(&dir.join("melspectrogram.onnx"))?,
+            embedding: load(&dir.join("embedding_model.onnx"))?,
+            classifier: load(classifier)?,
             audio: Vec::with_capacity(1760),
             mel_history: [1.; 76 * 32],
             features: [0.; 16 * 96],
             new_samples: 0,
             windows: 0,
         };
-        detector.reset()?;
+        detector
+            .reset()
+            .with_context(|| format!("initializing wake classifier {}", classifier.display()))?;
         Ok(detector)
     }
 
@@ -96,8 +101,15 @@ impl WakeDetector {
         let embedding = run(&mut self.embedding, &[1, 76, 32, 1], &self.mel_history)?;
         ensure!(embedding.len() == 96, "invalid embedding dimension");
         append(&mut self.features, &embedding)?;
-        let score = run(&mut self.classifier, &[1, 16, 96], &self.features)?[0];
+        let result = run(&mut self.classifier, &[1, 16, 96], &self.features)?;
+        let [score] = result.as_slice() else {
+            anyhow::bail!("wake classifier must return a single probability");
+        };
+        ensure!(
+            (0.0..=1.0).contains(score),
+            "invalid wake classifier probability"
+        );
         self.windows = self.windows.saturating_add(1);
-        Ok(Some(if self.windows <= 5 { 0. } else { score }))
+        Ok(Some(if self.windows <= 5 { 0. } else { *score }))
     }
 }

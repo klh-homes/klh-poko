@@ -296,13 +296,12 @@ mod tests {
         let dir = PathBuf::from(
             std::env::var_os("POKO_ASSET_DIR").unwrap_or_else(|| "/opt/poko/assets".into()),
         );
-        let mut detector = WakeDetector::load(&dir).unwrap();
-        let frames = recording(Path::new(
+        let mut detector = WakeDetector::load(&dir, &dir.join(crate::wake::DEFAULT_MODEL)).unwrap();
+        let (_, frames) = recording(Path::new(
             "../tests/fixtures/satellite/hey-jarvis-command.wav",
         ))
-        .unwrap()
-        .collect::<Result<Vec<_>>>()
         .unwrap();
+        let frames = frames.collect::<Result<Vec<_>>>().unwrap();
         let (a, b) = duplex(256 * 1024);
         let mut ws = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
         let mut peer = WebSocketStream::from_raw_socket(b, Role::Server, None).await;

@@ -2,10 +2,10 @@
 
 **下一步是在單一房間驗收 3A。** 用 Linux 筆電和 USB 會議喇叭就能開始。先用已發布的 Hey Jarvis 建立收音、播音與休眠的基準，再用同一套測試驗收 Hey Poko。Phase 4 必須完成 Raspberry Pi 5 永久安裝、長時間運轉測試，以及在實際房間逐句辨認 Kirin、Lesley 或無法確認的說話者。[Phase 4 聲紋驗收條件](ARCHITECTURE.md#phase-4-speaker-identification)
 
-| 階段 | 交接時的狀態（v0.2.0） | 完成條件 |
+| 階段 | 交接時的狀態（v0.3.0） | 完成條件 |
 | --- | --- | --- |
 | 3A 單房喚醒與休眠 | Rust 衛星與伺服器已發布，待實機驗收 | 在預定使用距離可連說喚醒詞與指令、打斷回覆、追問、休眠，再次喚醒 |
-| 3B 自訂 Hey Poko | 待訓練與整合 | 兩位使用者在房間的命中與誤喚醒表現達到雙方接受的門檻，發行映像可重播驗證 |
+| 3B 自訂 Hey Poko | 錄音、換模型與離線評測工具已完成，待訓練與實測 | 兩位使用者在房間的命中與誤喚醒表現達到雙方接受的門檻，發行映像可重播驗證 |
 | 3C 多房間 | 選房與 Console 校準已通過離線驗證，待雙房實測 | 同一句只執行一次，兩房獨立請求可同時進行，回覆送回正確房間 |
 | 3D 雙 Gemini 專案 | 伺服器已支援雙專案，待真實專案驗收 | 依 Poko 的 token 用量分配新對話，同次喚醒固定專案，可續接的回合保留上下文 |
 
@@ -29,10 +29,10 @@ Rust 衛星已在裝置端執行 openWakeWord ONNX。待機握手已確認為 `a
 
 ## 3B　把 Hey Jarvis 換成 Hey Poko
 
-1. 先與 Kirin、Lesley 確認平常會用的發音。準備正例（不同聲線、語速的 Hey Poko）與負例（日常單說「Poko」、近音詞、電視與環境噪音）。保留一組獨立驗收錄音。
+1. 先與 Kirin、Lesley 確認平常會用的發音。準備正例（不同聲線、語速的 Hey Poko）與負例（日常單說「Poko」、近音詞、電視與環境噪音）。保留一組獨立驗收錄音。在 Linux 筆電用 `python3 satellite/record.py ~/poko-recordings` 可錄製正例和背景音並產生評測清單。
 2. 依 openWakeWord 的流程合成訓練語音、混入噪音與房間殘響、訓練關鍵詞分類器，匯出與既有特徵模型相容的 ONNX。記錄資料來源、模型版本、授權與重建步驟。[openWakeWord 自訂模型訓練](https://github.com/dscripka/openWakeWord#training-new-models)
-3. 更新模型選取、映像打包與重播測試。目前 Rust 與下載腳本指定 Hey Jarvis。加入可分享的「Hey Poko＋指令」音檔，驗證兩種 CPU 架構的映像都能喚醒並保留第一句。[推論](../satellite/src/wake.rs) · [模型打包](../satellite/prepare-assets.sh) · [映像重播 CI](../.github/workflows/images.yaml)
-4. 沿用 3A 的裝置與條件，分開記錄每人的近／遠距漏喚醒次數及每小時誤喚醒次數。數值門檻待兩位使用者依實測確認；將選定的 threshold、分母與測試時長留在驗收紀錄。
+3. 衛星預設使用 Hey Jarvis，支援以 `POKO_WAKE_MODEL` 掛載相容的自訂 ONNX 分類器。待 Hey Poko 訓練完成，加入可分享的「Hey Poko＋指令」音檔，驗證兩種 CPU 架構的映像都能喚醒並保留第一句。[推論](../satellite/src/wake.rs) · [模型打包](../satellite/prepare-assets.sh) · [映像重播 CI](../.github/workflows/images.yaml)
+4. 沿用 3A 的裝置與條件，分開記錄每人的近／遠距漏喚醒次數及每小時誤喚醒次數。使用離線批次評測比較相同錄音在不同門檻的漏聽、誤醒與背景時長，按 `missed_clips` 找漏聽檔案，按 `background_triggers` 的毫秒位置回聽誤醒原因，選定候選門檻後再用保留的驗收錄音複驗。數值門檻待兩位使用者依實測確認。[模型選擇與批次評測](../satellite/README.md#offline-wake-evaluation)
 
 ## 3C　多房喚醒與結果歸屬
 
@@ -58,7 +58,7 @@ Rust 衛星已在裝置端執行 openWakeWord ONNX。待機握手已確認為 `a
 
 在 Poko 伺服器設定 `GEMINI_API_KEY`（`primary`）及來自另一個 Google Cloud 專案的 `GEMINI_SECONDARY_API_KEY`（`secondary`）。沿用單 key 設定時會直接連線。輪替同一專案的 key 時請保留其別名，讓帳本沿用該專案的歷史用量。[環境變數](../.env.example)
 
-以 owner 身分查詢 `GET /api/status` 的 `gemini_project_usage`。每個別名的 `actual` 是各回合已觀察到的 token 總數加總，`estimated` 是已結算但缺統計的估計量，`reserved` 是尚待統計的預留量。每次先預留 1,024 tokens，收到供應商統計後以同回合最高總量取代預留。成功連線後缺統計的回合以 1,024 結算，首次握手失敗則歸零。回合記入開始時的 UTC 月份。本機 POSIX volume 上的 `$POKO_STATE_DIR/gemini-usage.sqlite3` 保存帳目，伺服器重啟可結算遺留的預留。[帳本](../src/klh_poko/live/projects.py)
+以 owner 身分開啟 `/?usage` 可查看本月用量，也可查詢 `GET /api/status` 的 `gemini_project_usage`。每個別名的 `actual` 是各回合已觀察到的 token 總數加總，`estimated` 是已結算但缺統計的估計量，`reserved` 是尚待統計的預留量。每次先預留 1,024 tokens，收到供應商統計後以同回合最高總量取代預留。成功連線後缺統計的回合以 1,024 結算，首次握手失敗則歸零。回合記入開始時的 UTC 月份。本機 POSIX volume 上的 `$POKO_STATE_DIR/gemini-usage.sqlite3` 保存帳目，伺服器重啟可結算遺留的預留。[帳本](../src/klh_poko/live/projects.py)
 
 同專案失效的 handle 會以新 session 重試。遇 429 時該專案冷卻 60 秒，憑證被拒（401／403）則暫停使用直至服務完整重啟。切換專案時，新 session 可取得同一對話最近的文字及小蝸任務狀態。Gemini 未提供穩定的回合 ID，若續接時完整重播完全相同的回合，本機無法精確去重。這些數字適合比較 Poko 的負載，帳單仍以各專案的供應商紀錄為準。[連線策略](../src/klh_poko/live/routing.py) · [Gemini session resumption](https://ai.google.dev/gemini-api/docs/live-session#session-resumption)
 

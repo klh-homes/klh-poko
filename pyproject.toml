@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "klh-poko"
-version = "0.2.0"
+version = "0.3.0"
 description = "Poko — full-duplex voice assistant with Gemini Live and ACP background tasks"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -49,6 +49,9 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py314"
+
+[tool.ruff.per-file-target-version]
+"satellite/record.py" = "py39"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "ASYNC", "RUF"]

@@ -3,6 +3,8 @@
 !satellite/Cargo.lock
 !satellite/src/
 !satellite/src/**
+!satellite/tests/
+!satellite/tests/**
 !satellite/prepare-assets.sh
 !tests/fixtures/satellite/
 !tests/fixtures/satellite/hey-jarvis-command.wav

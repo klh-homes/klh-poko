@@ -1,4 +1,5 @@
 mod audio;
+mod evaluate;
 mod protocol;
 mod session;
 mod signature;
@@ -21,17 +22,20 @@ use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, http::HeaderValue},
 };
-use wake::WakeDetector;
+use wake::{DEFAULT_MODEL, WakeDetector};
 
-fn recording(path: &Path) -> Result<impl Iterator<Item = Result<MicFrame>>> {
-    let reader = hound::WavReader::open(path)?;
+fn recording(path: &Path) -> Result<(u32, impl Iterator<Item = Result<MicFrame>>)> {
+    let reader =
+        hound::WavReader::open(path).with_context(|| format!("opening {}", path.display()))?;
     let spec = reader.spec();
     ensure!(
-        (spec.channels, spec.sample_rate, spec.bits_per_sample) == (1, 16000, 16),
+        (spec.channels, spec.sample_rate, spec.bits_per_sample) == (1, 16000, 16)
+            && spec.sample_format == hound::SampleFormat::Int,
         "expected a mono 16 kHz PCM16 recording"
     );
+    let sample_count = reader.duration();
     let mut samples = reader.into_samples::<i16>();
-    Ok(std::iter::from_fn(move || {
+    let frames = std::iter::from_fn(move || {
         let mut frame = [0; 320];
         for (index, sample) in frame.iter_mut().enumerate() {
             match samples.next() {
@@ -42,7 +46,17 @@ fn recording(path: &Path) -> Result<impl Iterator<Item = Result<MicFrame>>> {
             }
         }
         Some(Ok(MicFrame(frame)))
-    }))
+    });
+    Ok((sample_count, frames))
+}
+
+fn parse_threshold(value: &str) -> Result<f32> {
+    let threshold: f32 = value.trim().parse().context("invalid wake threshold")?;
+    ensure!(
+        threshold > 0. && threshold < 1.,
+        "wake threshold must be between zero and one"
+    );
+    Ok(threshold)
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -53,17 +67,33 @@ async fn main() -> Result<()> {
     }
     let assets =
         PathBuf::from(env::var_os("POKO_ASSET_DIR").unwrap_or_else(|| "/opt/poko/assets".into()));
-    let threshold: f32 = env::var("POKO_WAKE_THRESHOLD")
-        .unwrap_or_else(|_| "0.5".into())
-        .parse()?;
-    ensure!(
-        threshold > 0. && threshold < 1.,
-        "wake threshold must be between zero and one"
-    );
-    let mut detector = WakeDetector::load(&assets)?;
+    let model = assets.join(env::var_os("POKO_WAKE_MODEL").unwrap_or_else(|| DEFAULT_MODEL.into()));
+    let mut detector = WakeDetector::load(&assets, &model)?;
+    let default_threshold = env::var("POKO_WAKE_THRESHOLD").unwrap_or_else(|_| "0.5".into());
+    match args.as_slice() {
+        [flag, manifest] if flag == "--evaluate" => {
+            return evaluate::run(
+                &mut detector,
+                &model,
+                Path::new(manifest),
+                &default_threshold,
+            );
+        }
+        [flag, manifest, option, thresholds]
+            if flag == "--evaluate" && option == "--thresholds" =>
+        {
+            return evaluate::run(&mut detector, &model, Path::new(manifest), thresholds);
+        }
+        _ => {}
+    }
+    let threshold = parse_threshold(&default_threshold)?;
     if let [flag, file] = args.as_slice() {
-        ensure!(flag == "--replay", "expected --replay FILE");
-        for (i, frame) in recording(Path::new(file))?.enumerate() {
+        ensure!(
+            flag == "--replay",
+            "expected --replay FILE or --evaluate MANIFEST"
+        );
+        let (_, frames) = recording(Path::new(file))?;
+        for (i, frame) in frames.enumerate() {
             if let Some(score) = detector.score(&frame?)?.filter(|s| *s >= threshold) {
                 println!("wake frame={} confidence={score:.4}", i + 1);
                 return Ok(());
@@ -71,7 +101,10 @@ async fn main() -> Result<()> {
         }
         bail!("no wake detected");
     }
-    ensure!(args.is_empty(), "expected --devices or --replay FILE");
+    ensure!(
+        args.is_empty(),
+        "expected --devices, --replay FILE or --evaluate MANIFEST [--thresholds LIST]"
+    );
     let url = env::var("POKO_WS_URL")?;
     let request = url.as_str().into_client_request()?;
     let mut bearer =
