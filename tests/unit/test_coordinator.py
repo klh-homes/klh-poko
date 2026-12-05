@@ -354,12 +354,16 @@ async def test_unheard_report_retries_once_and_never_credits_other_playback(empt
     assert record.played_samples == 0
 
 
-async def test_new_user_utterance_ends_attribution_of_unanswered_report() -> None:
+@pytest.mark.parametrize(
+    "unconfirmed",
+    ["小蝸任務 T dash 11 回報，已完成。", "小蝸任務 T dash 1 回報。", "已交給小蝸任務 t-1。"],
+)
+async def test_new_user_utterance_ends_attribution_of_unanswered_report(unconfirmed: str) -> None:
     sink = FakeSink()
     coord = ConversationCoordinator(conversation_id="c1", caller_role="owner", sink=sink)
     await coord.wake()
-    record = coord.register_task(task_id="t1", description="Check status")
-    await coord.on_task_failed("t1", "Query timed out")
+    record = coord.register_task(task_id="t-1", description="Check status")
+    await coord.on_task_failed("t-1", "Query timed out")
     await coord.set_mic_active(True)
     await coord.set_mic_active(False)
     assert record.delivery_status == "pending"
@@ -371,12 +375,12 @@ async def test_new_user_utterance_ends_attribution_of_unanswered_report() -> Non
     assert record.delivery_status == "speaking"
     assert record.played_samples == 0
     assert record.report_start_sample == 480
-    assert sink.results == ["t1"]
-    assert sink.delivered == ["t1", "t1"]
+    assert sink.results == ["t-1"]
+    assert sink.delivered == ["t-1", "t-1"]
 
     # An unrelated provider acknowledgement is audio too, but cannot close the report.
     await coord.set_model_active(True)
-    coord.note_output_transcript("小蝸任務 t11 回報，已完成。")
+    coord.note_output_transcript(unconfirmed)
     sink.output_sample_pos = 960
     await coord.set_model_active(False, final_sample_pos=960)
     await coord.handle_playback_ack(stream_epoch=0, played_sample_pos=960, playback_active=False)
