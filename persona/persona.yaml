@@ -1,5 +1,5 @@
 name: Poko
-wake_word: Hey Poko
+wake_word: Hey Poko  # Persona name for the wake phrase. The v0.1.0 satellite detects Hey Jarvis.
 language: zh-TW
 
 live:
@@ -11,7 +11,7 @@ live:
   enable_context_compression: true
   enable_session_resumption: true
 
-  # Phase 3 secondary provider config (hot-swappable on next conversation)
+  # Reserved settings for the deferred OpenAI Live adapter.
   openai:
     model: gpt-live-1.1
     voice: marin

@@ -6,7 +6,7 @@ The Rust satellite runs the three openWakeWord ONNX models on the microphone dev
 
 Use a 64-bit Linux OS and an ALSA input/output device such as a USB conference speakerphone with echo cancellation. The container accepts 16 kHz mono input and plays 24 kHz mono output. Install Docker Engine and its Compose plugin. Deploy a Poko server that understands the satellite's `standby` hello mode.
 
-Download `compose.yaml` from the matching `v*` GitHub Release. In the same directory configure the following environment variables (Compose also reads a local `.env` file).
+Download the satellite's `compose.yaml` from the [matching server release](https://github.com/klh-homes/klh-poko/releases). For a source checkout, run the satellite Compose commands below from the `satellite/` directory. Configure the following environment variables alongside that Compose file (Compose also reads a local `.env` file).
 
 | Variable | Value |
 | --- | --- |
@@ -16,9 +16,9 @@ Download `compose.yaml` from the matching `v*` GitHub Release. In the same direc
 | `POKO_SATELLITE_VERSION` | The exact release tag, for example `v0.1.0` |
 | `AUDIO_GID` | Numeric group owning the audio device, e.g. from `stat -c %g /dev/snd/controlC0` |
 
-Run `docker compose up -d`. The release image includes both linux/amd64 and linux/arm64. Preview builds from a checkout can use `docker build -f satellite/Dockerfile -t ghcr.io/klh-homes/klh-poko-satellite:local .` and `POKO_SATELLITE_VERSION=local`.
+Before starting the service, run `docker compose run --rm klh-poko-satellite --devices`. Set `POKO_INPUT_DEVICE` and `POKO_OUTPUT_DEVICE` to the printed numeric IDs or exact device names when the defaults are unsuitable. Then run `docker compose up -d`. Verify capture and playback on the same speakerphone and again after reboot. For the couch-distance, echo and timeout checks, follow the [3A room acceptance checklist](../docs/PHASE_3_HANDOFF.md).
 
-To inspect the devices exposed to the container, run `docker compose run --rm klh-poko-satellite --devices`. Set `POKO_INPUT_DEVICE` and `POKO_OUTPUT_DEVICE` to the printed numeric IDs or exact device names when the default device is unsuitable. Verify capture and playback on the same speakerphone and again after reboot. The wake confidence threshold is configurable with `POKO_WAKE_THRESHOLD` (default 0.5).
+The release image includes both linux/amd64 and linux/arm64. For a preview build, run `docker build -f satellite/Dockerfile -t ghcr.io/klh-homes/klh-poko-satellite:local .` **from the repository root**, then use `POKO_SATELLITE_VERSION=local` with the satellite Compose file. Set `POKO_WAKE_THRESHOLD` to a value strictly between 0 and 1 to tune sensitivity (default 0.5).
 
 ## Conversation
 
@@ -28,8 +28,8 @@ On timeout or an explicit request to rest, the server closes Live and sends a lo
 
 ## Model and release
 
-The satellite runs a native Rust executable with ONNX Runtime and PortAudio. The final image includes the shared libraries, the three model files and two Mandarin farewell recordings. All inference and farewell playback happen on-device. To check detection with a recording, mount a mono 16 kHz PCM16 WAV file and pass `--replay /path/to/clip.wav` to the container.
+The satellite runs a native Rust executable with ONNX Runtime and PortAudio. The final image includes the shared libraries, three wake-word model files and two Mandarin farewell recordings. Wake-word detection and farewell playback happen on-device. During an awake conversation the Poko server streams speech to Gemini Live. To check detection with a recording, mount a mono 16 kHz PCM16 WAV file and pass `--replay /path/to/clip.wav` to the container.
 
-Release tags beginning with `v` publish the dual-architecture satellite image and the amd64 server image under the same version after the native wake replays and server checks pass. Test recordings and a local audio-device test cover different aspects: the recording verifies wake inference, buffering and framing, while the device test establishes capture, playout and acoustic performance in the room.
+Publishing a GitHub Release with a `v` tag builds both native satellite images and the amd64 server image. During the build the Rust session test checks command buffering, framing and rearming. CI then runs `--replay` in each finished satellite image to check that the packaged detector recognizes the fixture. The room test checks the microphone, speaker and acoustics with the same release.
 
 The bundled pretrained models are from [David Scripka's openWakeWord v0.5.1 release](https://github.com/dscripka/openWakeWord/releases/tag/v0.5.1), distributed under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). The model files are distributed unmodified. The replay fixture contains a synthetic “Hey Jarvis, what time is it?” generated with [the Piper LJSpeech voice](https://huggingface.co/rhasspy/piper-voices/tree/main/en/en_US/ljspeech/medium), converted to mono 16 kHz PCM with silence padding.
