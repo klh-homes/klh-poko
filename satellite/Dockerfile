@@ -1,15 +1,30 @@
-FROM python:3.11-slim-bookworm
-ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/poko
-WORKDIR /opt/poko
-RUN apt-get update && apt-get install -y --no-install-recommends libportaudio2 libasound2-plugins espeak-ng ca-certificates \
+FROM python:3.11-slim-bookworm AS assets
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl espeak-ng sox \
     && rm -rf /var/lib/apt/lists/*
-COPY --chmod=0444 satellite/requirements.txt ./
-RUN pip install --no-cache-dir --only-binary=:all: -r requirements.txt
-COPY --chmod=0444 satellite/prepare_assets.py satellite/README.md ./
-RUN python prepare_assets.py
-WORKDIR /opt/poko/klh_poko/audio
-COPY --chmod=0444 src/klh_poko/audio/protocol.py ./
-WORKDIR /opt/poko
-COPY --chmod=0444 satellite/audio.py satellite/client.py ./
+# The upstream wheel distributes the same native CPU library for both target architectures.
+RUN pip install --no-cache-dir --no-deps --only-binary=:all: --target=/tmp/ort onnxruntime==1.32.0 \
+    && mkdir -p /opt/poko/lib /opt/poko/licenses \
+    && cp /tmp/ort/onnxruntime/capi/libonnxruntime.so.* /opt/poko/lib/libonnxruntime.so \
+    && cp /tmp/ort/onnxruntime/LICENSE /tmp/ort/onnxruntime/ThirdPartyNotices.txt /opt/poko/licenses/
+COPY satellite/prepare-assets.sh /tmp/
+RUN sh /tmp/prepare-assets.sh
+
+FROM rust:1-bookworm AS build
+RUN rustup component add rustfmt
+RUN apt-get update && apt-get install -y --no-install-recommends portaudio19-dev && rm -rf /var/lib/apt/lists/*
+WORKDIR /src/satellite
+COPY --from=assets /opt/poko /opt/poko
+ENV ORT_DYLIB_PATH=/opt/poko/lib/libonnxruntime.so
+COPY satellite/Cargo.toml satellite/Cargo.lock ./
+COPY satellite/src ./src
+COPY tests/fixtures/satellite /src/tests/fixtures/satellite
+RUN cargo fmt --check && cargo test --locked --release && cargo build --locked --release
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends libportaudio2 libasound2-plugins ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=assets /opt/poko /opt/poko
+COPY --from=build /src/satellite/target/release/poko-satellite /usr/local/bin/
+ENV ORT_DYLIB_PATH=/opt/poko/lib/libonnxruntime.so
 USER 65532:65532
-CMD ["python", "client.py"]
+ENTRYPOINT ["poko-satellite"]

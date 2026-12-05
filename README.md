@@ -47,7 +47,7 @@ uv run klh-poko
 
 ## Local wake-word satellite
 
-The [Phase 3A Linux client](satellite/README.md) listens locally for Hey Jarvis and connects to Live on detection. The Web Console also supports manual wake.
+The [Phase 3A Rust client for Linux](satellite/README.md) listens locally for Hey Jarvis and connects to Live on detection. The Web Console also supports manual wake.
 
 ## Testing Layers
 

@@ -1,6 +1,6 @@
 # Poko single-room satellite
 
-The Linux satellite runs openWakeWord on the microphone device. A room keeps its authenticated control WebSocket connected to Poko while listening locally for **Hey Jarvis**. A detection starts Live. The client buffers the end of the wake phrase and subsequent speech during connection setup so that a command can follow the name immediately.
+The Rust satellite runs the three openWakeWord ONNX models on the microphone device. A room keeps its authenticated control WebSocket connected to Poko while listening locally for **Hey Jarvis**. A detection starts Live. The client buffers the end of the wake phrase and subsequent speech during connection setup so that a command can follow the name immediately.
 
 ## Running on a Linux PC or Raspberry Pi 5
 
@@ -18,7 +18,7 @@ Download `compose.yaml` from the matching `satellite-v*` GitHub Release. In the 
 
 Run `docker compose up -d`. The release image includes both linux/amd64 and linux/arm64. Preview builds from a checkout can use `docker build -f satellite/Dockerfile -t ghcr.io/klh-homes/poko-satellite:local .` and `POKO_SATELLITE_VERSION=local`.
 
-To inspect the devices exposed to the container, run `docker compose run --rm poko-satellite python -m sounddevice`. Set `POKO_INPUT_DEVICE` and `POKO_OUTPUT_DEVICE` to unambiguous device names when the default device is unsuitable. Verify capture and playback on the same speakerphone and again after reboot. The wake confidence threshold is configurable with `POKO_WAKE_THRESHOLD` (default 0.5).
+To inspect the devices exposed to the container, run `docker compose run --rm poko-satellite --devices`. Set `POKO_INPUT_DEVICE` and `POKO_OUTPUT_DEVICE` to the printed numeric IDs or exact device names when the default device is unsuitable. Verify capture and playback on the same speakerphone and again after reboot. The wake confidence threshold is configurable with `POKO_WAKE_THRESHOLD` (default 0.5).
 
 ## Conversation
 
@@ -28,7 +28,7 @@ On timeout or an explicit request to rest, the server closes Live and sends a lo
 
 ## Model and release
 
-The client uses Python 3.11 and ONNX Runtime. The server uses Python 3.14. openWakeWord 0.6.0 declares a Linux TFLite runtime dependency even when inference uses ONNX. The image includes the upstream Hey Jarvis and feature models and two locally rendered Mandarin farewell clips. At runtime the model and prompts are read from the image.
+The satellite runs a native Rust executable with ONNX Runtime and PortAudio. The final image includes the shared libraries, the three model files and two Mandarin farewell recordings. All inference and farewell playback happen on-device. To check detection with a recording, mount a mono 16 kHz PCM16 WAV file and pass `--replay /path/to/clip.wav` to the container.
 
 Release tags beginning with `satellite-v` publish one GHCR image after each native architecture passes the recorded audio test. Test recordings and a local audio-device test cover different aspects: the recording verifies wake inference, buffering and framing, while the device test establishes capture, playout and acoustic performance in the room.
 

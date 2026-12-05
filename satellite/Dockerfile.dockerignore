@@ -1,8 +1,8 @@
 **
-!satellite/requirements.txt
-!satellite/Dockerfile
-!satellite/prepare_assets.py
-!satellite/audio.py
-!satellite/client.py
-!src/klh_poko/audio/protocol.py
-!satellite/README.md
+!satellite/Cargo.toml
+!satellite/Cargo.lock
+!satellite/src/
+!satellite/src/**
+!satellite/prepare-assets.sh
+!tests/fixtures/satellite/
+!tests/fixtures/satellite/hey-jarvis-command.wav
