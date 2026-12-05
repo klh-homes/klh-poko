@@ -60,7 +60,7 @@ class HomeConfig(BaseModel):
 
 
 class PermissionsConfig(BaseModel):
-    guest_can_delegate: bool = False
+    guest_can_delegate: bool = True
     guest_allowlisted_domains: list[str] = Field(
         default_factory=lambda: ["light", "scene", "climate", "media_player"]
     )

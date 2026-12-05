@@ -58,7 +58,7 @@ JSON text frames carry control signals: `hello`, `wake_detected`, `barge_in`, `p
 
 Every audio connection carries `caller_role` (`owner` | `guest`):
 - Authenticated Web Console (`POKO_OWNER_TOKEN` → HttpOnly Cookie) runs as `owner`.
-- Future shared-room satellites can default to `guest` (allowlisted HA fast tools only) and upgrade to `owner` via local `sherpa-onnx` speaker verification in Phase 4.
+- Shared-room satellites authenticate as `guest`. By default this role can delegate to 小蝸 and use its allowlisted HA fast tools. Set `permissions.guest_can_delegate: false` to disable guest task tools. Speaker-specific permissions are deferred until speaker verification is available.
 
 ## Rollout Phases
 

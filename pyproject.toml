@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "klh-poko"
-version = "0.1.0"
+version = "0.1.1"
 description = "Poko — low-latency full-duplex Live Voice Agent (Gemini 4 Live / OpenAI Live + ACP slow brain)"
 readme = "README.md"
 license = { file = "LICENSE" }

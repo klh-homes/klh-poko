@@ -802,13 +802,13 @@ class ConversationBridge:
 
         # Live has the original utterance and any explicit refusal to delegate.
         # A transport success can still carry a partial or failed HA intent.
-        if self.coordinator.caller_role == "owner" and self._brain_manager is not None:
+        if self.coordinator.can_delegate_task() and self._brain_manager is not None:
             result = {
                 **result,
                 "instruction": (
-                    "Check whether the owner's goal was fulfilled. If incomplete or outside "
+                    "Check whether the caller's goal was fulfilled. If incomplete or outside "
                     "Assist's capabilities, call delegate_task with the original goal, this tool, "
-                    "its arguments and actual result unless the owner declined delegation or "
+                    "its arguments and actual result unless the caller declined delegation or "
                     "permission was denied. Verify uncertain side effects before further action."
                 ),
             }
