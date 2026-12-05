@@ -2,9 +2,9 @@
 
 ## Design Goals
 
-1. **Full-duplex, low-latency voice UX**: ~0.4s first-audio response via a Live speech-to-speech model (`gemini-4-live`, swappable to `gpt-live-1.1`), with instant local barge-in flush (<50ms client playout cutoff).
+1. **Full-duplex, low-latency voice UX**: ~0.4s first-audio response via a Live speech-to-speech model (`gemini-4-live`), with instant local barge-in flush (<50ms client playout cutoff).
 2. **Non-blocking dual-brain delegation**: Continue talking while complex tasks execute asynchronously in an ACP slow brain (`agy acp` / `codex-acp`) with full MCP and skills access, reporting back when idle (`WHEN_IDLE`).
-3. **Hardware-decoupled transport**: A single LAN WebSocket (`/ws/audio`) serves the embedded browser Web Debug Console (Phase 1–3) and future public-area Pi / Mini PC hardware satellites (Phase 4) with identical framing.
+3. **Hardware-decoupled transport**: A single LAN WebSocket (`/ws/audio`) serves the embedded Web Debug Console and the Rust room satellite with identical audio framing.
 4. **Provider swappability without leaky abstractions**: Strict boundaries between `conversation`, `audio`, `live`, `acp`, and `home`.
 
 ## Independent Lifetimes & Task Ledger
@@ -26,7 +26,7 @@ Every delegated background job is recorded in `TaskLedger`, keyed by `(conversat
 ### Reconnect & Sleep Continuity
 
 - On Gemini `GoAway` / reconnect, `resumable` may be `false` mid-turn or mid-tool-call. `TaskLedger.reconcile_reconnect()` checks which completed/undelivered tasks lost their original `provider_call_id` and schedules them for fresh-context delivery once idle—never blindly re-dispatching home actions with unknown side effects.
-- If a conversation sleeps before a background task completes, the result is retained in the Console Task Ledger (`retained_in_console`) and requeued on the next wake of the same conversation. Poko delivers the actual outcome of each task in turn. Once playback is acknowledged, subsequent wakes skip that task.
+- Sleep closes the provider session and clears its resumption handle. The client WebSocket stays open, so the next wake keeps its `conversation_id` and can deliver unheard results from the in-memory task ledger. Poko delivers each outcome in turn and records its playback acknowledgement. Reloading the Console or reconnecting a satellite's WebSocket creates a new conversation. Household memories stored through Hindsight can be recalled across those conversations.
 
 A user utterance holds report delivery through the reply's idle boundary. Gemini PCM frames have no task ID. Only one report is outstanding, and the bridge asks Poko to introduce that report with its task ID, for example “小蝸任務一回報” for `t-1`. The coordinator checks the output transcription for that introduction and requires the client to acknowledge the final sample of the same turn. An unrelated answer or acceptance acknowledgement leaves the task unheard. A silent or unconfirmed response gets one fresh-context retry before retention in the Console.
 
@@ -43,11 +43,14 @@ Binary frames carry a 17-byte network-endian (`!BIIQ`) header followed by raw PC
 
 A satellite registers with `hello(mode="standby")` and sends `wake_detected` on local inference. The existing Console hello starts Live immediately. On sleep, the satellite receives `sleep_notice` after Live disconnects and renders its farewell locally.
 
-JSON text frames carry control signals: `hello`, `wake_detected`, `barge_in`, `playback_ack`, `flush`, `state`, `transcript`, `task_ledger`, `sleep`, and `runtime_override`.
+| Direction | JSON messages |
+| --- | --- |
+| Client → server | `hello`, `wake_detected`, `barge_in`, `playback_ack`, `cancel_task`, `sleep`, `runtime_override` |
+| Server → client | `state`, `flush`, `transcript`, `task_ledger`, `search_grounding`, `sleep_notice` (standby satellite) |
 
 ## Persona & ACP Isolation
 
-- `persona/` is mounted **read-only** in Docker.
+- Local Compose mounts `persona/` read-only. The server release packages it in the image and runs as the unprivileged `poko` user.
 - **Poko (Live)** receives `persona/SOUL.md` and the caller role in its system instructions. When a request needs 小蝸, Poko calls `delegate_task` and waits for an accepted response with a task ID before confirming the handoff.
 - **小蝸 (ACP)** receives the task from Poko. At startup the service writes `persona/AGENTS.md` as the worker's `workspace/AGENTS.md` and copies `persona/skills/` to `workspace/.agents/skills/`. Both Codex and agy use that workspace. 小蝸 returns the execution result, and Poko tracks and speaks it in the originating conversation.
 - `agy` and `codex-acp` each receive their own **isolated writable `HOME` subdirectory** under the single persistent `POKO_STATE_DIR` volume (`/state/agy-home`, `/state/codex-home`, `/state/workspace`) so OAuth credentials survive container replacement without mutating `persona/` or splitting into multiple Docker volumes.
@@ -58,12 +61,22 @@ JSON text frames carry control signals: `hello`, `wake_detected`, `barge_in`, `p
 
 Every audio connection carries `caller_role` (`owner` | `guest`):
 - Authenticated Web Console (`POKO_OWNER_TOKEN` → HttpOnly Cookie) runs as `owner`.
-- Future shared-room satellites can default to `guest` (allowlisted HA fast tools only) and upgrade to `owner` via local `sherpa-onnx` speaker verification in Phase 4.
+- Shared-room satellites authenticate with a guest token and use the guest HA allowlist. Phase 4 requires local speaker identification. The server continues to enforce tool permissions independently of the speaker match.
+
+### Phase 4 speaker identification
+
+Phase 4 is complete only after the installed Raspberry Pi 5 and conference speakerphone can identify Kirin and Lesley and return **unknown** for an unrecognized or uncertain voice. The proposed implementation uses a pretrained sherpa-onnx speaker embedding model on the Pi. Each person enrolls with several short phrases. On each spoken command, the satellite compares the utterance to the enrolled voices. A short, overlapping or ambiguous sample can return unknown. The next speaker in the conversation gets a fresh decision.
+
+For room acceptance, record correct matches, wrong-person matches and unknown results at the usual speaking distance. Include a visitor, a speaker change during a conversation, TV dialogue and a recording of an enrolled speaker. Review the results before deciding which actions, if any, can use a voice match for authorization. A match alone leaves the satellite's guest permissions in place.
 
 ## Rollout Phases
 
-- **Phase 0**: Repo skeleton, core contracts, CI (L1/L2), and opt-in L4 runtime probe.
-- **Phase 1**: End-to-end Gemini 4 Live + `agy acp` loop with Web Console (second spoken command during running ACP job + Live reconnect survival + idle report delivery), curated allowlisted HA REST tools, and L3 synthetic audio replay. (Wake-time Sonos ducking is intentionally kept out of Poko Core; if needed in Phase 4, HA automations can react to Poko wake/sleep state events.)
-- **Phase 2**: Full `codex-acp` support, dynamic model/effort switching, three cancellation paths, sequential wake delivery of sleep-retained results, full `mcp.json` & `skills/` wiring.
-- **Phase 3**: Single-room local wake (3A, using the included Hey Jarvis model), custom `openWakeWord` (`Hey Poko`) + multi-satellite confidence arbitration + `OpenAILiveAdapter` (`gpt-live-1.1`).
-- **Phase 4**: Ultra-thin Pi / Mini PC hardware satellite client + optional `sherpa-onnx` speaker verification.
+| Phase | Scope | Status at v0.1.0 |
+| --- | --- | --- |
+| 0 | Establish the repository, audio and agent contracts, offline CI and opt-in probes for the real providers. | Delivered. [Test layers](../README.md#testing-layers) |
+| 1 | Talk to Gemini Live in the Web Console, use allowlisted HA tools, and continue speaking while an agy job runs. Reconnect and deliver the job result when idle. | Delivered. [Bridge contract tests](../tests/contract/test_live_bridge_contract.py) |
+| 2 | Add Codex ACP, model and effort selection, cancellation, HA delegation, skills and shared household memory. Speak each retained result on wake and mark it delivered after its playback acknowledgement. | Delivered. [Production acceptance record](PHASE_3_HANDOFF.md#已交付的基準) |
+| 3 | Wake and sleep in one room (3A), train Hey Poko (3B), coordinate multiple rooms (3C), and balance new Live sessions across two Gemini projects by token usage (3D). | 3A software released, room acceptance pending. 3B–3D planned. [Handoff and acceptance criteria](PHASE_3_HANDOFF.md) |
+| 4 | Install the Raspberry Pi 5 and USB conference speakerphone permanently, verify audio, resource use and reliability over extended operation, and deliver local speaker identification. HA automations can add speaker ducking at wake if needed. | Planned. Requires [speaker identification and room acceptance](#phase-4-speaker-identification). The released satellite can already be used for the 3A room test. [Satellite setup](../satellite/README.md) |
+
+The OpenAI Live adapter is deferred. Gemini is the voice provider for Phase 3.

@@ -1,4 +1,4 @@
-"""Live voice provider adapters (Gemini 4 Live primary; OpenAI Live secondary)."""
+"""Live voice adapter contract and Gemini implementation."""
 
 from klh_poko.live.base import (
     AudioDeltaEvent,
