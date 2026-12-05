@@ -1,6 +1,10 @@
 import { openCalibration } from "./calibration.js";
 
-const calibrationMode = new URLSearchParams(location.search).has("calibration");
+import { openUsage } from "./usage.js";
+
+const query = new URLSearchParams(location.search);
+const view = query.has("usage") ? "usage" : query.has("calibration") ? "calibration" : "voice";
+const openOwnerView = view === "usage" ? openUsage : openCalibration;
 const HEADER_SIZE = 17;
 const FRAME_KIND_CLIENT_PCM16K = 1;
 const FRAME_KIND_SERVER_PCM24K = 2;
@@ -430,7 +434,7 @@ els.loginForm.onsubmit = async (ev) => {
   if (resp.ok) {
     els.tokenInput.value = "";
     els.loginDialog.close();
-    if (calibrationMode) return openCalibration();
+    if (view !== "voice") return openOwnerView();
     logLine("system", "Authenticated as owner");
     connectWs();
   } else {
@@ -438,13 +442,12 @@ els.loginForm.onsubmit = async (ev) => {
   }
 };
 
-if (calibrationMode) {
-  for (const el of document.querySelectorAll("[data-voice]")) el.hidden = true;
-  document.getElementById("calibration").hidden = false;
-  const link = document.getElementById("modeLink");
-  link.href = "/";
-  link.textContent = "開啟語音 Console";
-  openCalibration();
-} else {
+if (view === "voice") {
   connectWs();
+} else {
+  for (const el of document.querySelectorAll("[data-voice]")) el.hidden = true;
+  document.getElementById(view).hidden = false;
+  document.getElementById(view === "usage" ? "usageLink" : "modeLink").hidden = true;
+  document.getElementById("voiceLink").hidden = false;
+  openOwnerView();
 }

@@ -9,6 +9,7 @@ import secrets
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -344,7 +345,7 @@ def create_app(
             ),
         }
 
-    def require_calibration_owner(request: Request) -> None:
+    def require_console_owner(request: Request) -> None:
         auth = request.headers.get("authorization")
         role = resolve_role(
             session_cookie=request.cookies.get(SESSION_COOKIE_NAME),
@@ -361,6 +362,16 @@ def create_app(
                 and resolve_role(session_cookie=None, auth_header=auth, allow_dev=False) != "owner"
             ):
                 raise HTTPException(status_code=403, detail="Same-origin owner request required")
+
+    @app.get("/api/gemini-usage")
+    async def gemini_usage(request: Request, response: Response) -> dict[str, Any]:
+        require_console_owner(request)
+        month = datetime.now(UTC).strftime("%Y-%m")
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "month": month,
+            "projects": project_ledger.snapshot(month) if project_ledger is not None else {},
+        }
 
     def calibration_status(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = "no-store"
@@ -379,12 +390,12 @@ def create_app(
 
     @app.get("/api/room-arbitration")
     async def get_calibration(request: Request, response: Response) -> dict[str, Any]:
-        require_calibration_owner(request)
+        require_console_owner(request)
         return calibration_status(response)
 
     @app.put("/api/room-arbitration")
     async def set_calibration(request: Request, response: Response) -> dict[str, Any]:
-        require_calibration_owner(request)
+        require_console_owner(request)
         try:
             settings = ArbitrationSettings.model_validate_json(await request.body())
         except ValidationError as exc:
@@ -399,7 +410,7 @@ def create_app(
 
     @app.delete("/api/room-arbitration")
     async def reset_calibration(request: Request, response: Response) -> dict[str, Any]:
-        require_calibration_owner(request)
+        require_console_owner(request)
         save_calibration(calibration.defaults)
         return calibration_status(response)
 
