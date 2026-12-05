@@ -18,6 +18,7 @@ from klh_poko.live.base import (
     ToolCallEvent,
     ToolDeclaration,
     TranscriptDeltaEvent,
+    UsageEvent,
 )
 from klh_poko.live.gemini import (
     GeminiLiveAdapter,
@@ -85,8 +86,8 @@ def test_translate_gemini_server_messages() -> None:
 
     events = translate_gemini_server_message(msg)
     assert events == [
+        UsageEvent(turn_complete=True),
         SessionResumptionEvent(handle="h2", resumable=True),
-        GoAwayEvent(time_left_seconds=45.0),
         ToolCallEvent(call_id="c1", name="delegate_task", args={"task": "check logs"}),
         ToolCallCancellationEvent(call_ids=["c0"]),
         InterruptedEvent(),
@@ -94,6 +95,7 @@ def test_translate_gemini_server_messages() -> None:
         TranscriptDeltaEvent(role="assistant", text="hi there", final=False),
         AudioDeltaEvent(pcm24k=b"\x01\x02"),
         ModelIdleEvent(),
+        GoAwayEvent(time_left_seconds=45.0),
     ]
 
 
@@ -106,7 +108,7 @@ def test_interaction_status_overrides_turn_complete_for_model_idle() -> None:
             interaction_status=types.InteractionStatus.IN_PROGRESS,
         )
     )
-    assert translate_gemini_server_message(in_progress) == []
+    assert translate_gemini_server_message(in_progress) == [UsageEvent(turn_complete=True)]
 
     idle = SimpleNamespace(
         server_content=SimpleNamespace(
@@ -114,7 +116,10 @@ def test_interaction_status_overrides_turn_complete_for_model_idle() -> None:
             interaction_status=types.InteractionStatus.IDLE,
         )
     )
-    assert translate_gemini_server_message(idle) == [ModelIdleEvent()]
+    assert translate_gemini_server_message(idle) == [
+        UsageEvent(turn_complete=True),
+        ModelIdleEvent(),
+    ]
 
 
 async def test_live_adapter_connects_on_v1beta() -> None:
@@ -138,6 +143,7 @@ async def test_gemini_live_adapter_reads_multiple_turns_before_eof() -> None:
         [
             SimpleNamespace(
                 server_content=SimpleNamespace(
+                    model_turn=SimpleNamespace(parts=[]),
                     output_transcription=SimpleNamespace(text="turn 1", finished=True),
                     turn_complete=True,
                     interaction_status=types.InteractionStatus.IDLE,
@@ -147,6 +153,7 @@ async def test_gemini_live_adapter_reads_multiple_turns_before_eof() -> None:
         [
             SimpleNamespace(
                 server_content=SimpleNamespace(
+                    model_turn=SimpleNamespace(parts=[]),
                     output_transcription=SimpleNamespace(text="turn 2", finished=True),
                     turn_complete=True,
                     interaction_status=types.InteractionStatus.IDLE,
@@ -171,8 +178,10 @@ async def test_gemini_live_adapter_reads_multiple_turns_before_eof() -> None:
 
     collected = [ev async for ev in adapter.events()]
     assert collected == [
+        UsageEvent(turn=0, turn_complete=True),
         TranscriptDeltaEvent(role="assistant", text="turn 1", final=True),
         ModelIdleEvent(),
+        UsageEvent(turn=1, turn_complete=True),
         TranscriptDeltaEvent(role="assistant", text="turn 2", final=True),
         ModelIdleEvent(),
         DisconnectedEvent(reason="eof"),
@@ -237,4 +246,114 @@ def test_search_activity_with_no_individual_source_urls() -> None:
     )
     assert translate_gemini_server_message(message) == [
         SearchGroundingEvent(queries=["Taipei weather"], sources=[])
+    ]
+
+
+def test_usage_total_excludes_overlapping_breakdowns_and_preserves_control() -> None:
+    from google.genai import types
+
+    message = types.LiveServerMessage.model_validate(
+        {
+            "usageMetadata": {
+                "totalTokenCount": 17,
+                "promptTokenCount": 10,
+                "responseTokenCount": 7,
+                "cachedContentTokenCount": 8,
+                "promptTokensDetails": [{"modality": "AUDIO", "tokenCount": 10}],
+            },
+            "sessionResumptionUpdate": {"resumable": True, "newHandle": "fake"},
+            "serverContent": {"interrupted": True, "turnComplete": True},
+            "goAway": {"timeLeft": "5s"},
+        }
+    )
+    events = translate_gemini_server_message(message, turn=3)
+    assert events[:-1] == [
+        UsageEvent(17, 3, turn_complete=True),
+        SessionResumptionEvent("fake", True),
+        InterruptedEvent(),
+        ModelIdleEvent(),
+    ]
+    assert isinstance(events[-1], GoAwayEvent)
+
+
+def test_usage_with_zero_full_components_and_incomplete_reports() -> None:
+    from google.genai import types
+
+    for fields, expected in (
+        ({"totalTokenCount": 0}, 0),
+        ({"promptTokenCount": 10, "cachedContentTokenCount": 5}, None),
+        (
+            {
+                "promptTokenCount": 8,
+                "responseTokenCount": 6,
+                "toolUsePromptTokenCount": 3,
+                "thoughtsTokenCount": 2,
+                "cachedContentTokenCount": 4,
+            },
+            19,
+        ),
+    ):
+        message = types.LiveServerMessage.model_validate({"usageMetadata": fields})
+        assert translate_gemini_server_message(message) == [UsageEvent(expected)]
+
+
+async def test_standalone_usage_and_late_replays_keep_the_generation_turn() -> None:
+    from google.genai import types
+
+    batches = iter(
+        [
+            [
+                {"usageMetadata": {"totalTokenCount": 2}},
+                {"serverContent": {"modelTurn": {"parts": []}}},
+                {"serverContent": {"turnComplete": True}, "usageMetadata": {"totalTokenCount": 7}},
+            ],
+            [
+                {"usageMetadata": {"totalTokenCount": 7}},
+                {"serverContent": {"modelTurn": {"parts": []}}},
+                {"serverContent": {"turnComplete": True}, "usageMetadata": {"totalTokenCount": 7}},
+            ],
+            [],
+        ]
+    )
+
+    class Session:
+        async def receive(self):
+            for raw in next(batches):
+                yield types.LiveServerMessage.model_validate(raw)
+
+    adapter = GeminiLiveAdapter(api_key="fake")
+    adapter._session = Session()
+    reports = [event async for event in adapter.events() if isinstance(event, UsageEvent)]
+    assert reports == [
+        UsageEvent(2),
+        UsageEvent(turn=0),
+        UsageEvent(7, 0, True),
+        UsageEvent(7, 0),
+        UsageEvent(turn=1),
+        UsageEvent(7, 1, True),
+    ]
+
+
+async def test_duplicated_terminal_frame_and_distinct_outputless_turn() -> None:
+    from google.genai import types
+
+    final = {
+        "serverContent": {"modelTurn": {"parts": []}, "turnComplete": True},
+        "usageMetadata": {"totalTokenCount": 20},
+    }
+    silent = {"serverContent": {"turnComplete": True}, "usageMetadata": {"totalTokenCount": 7}}
+    batches = iter([[final], [final], [silent], [silent], []])
+
+    class Session:
+        async def receive(self):
+            for raw in next(batches):
+                yield types.LiveServerMessage.model_validate(raw)
+
+    adapter = GeminiLiveAdapter(api_key="fake")
+    adapter._session = Session()
+    assert [event async for event in adapter.events() if isinstance(event, UsageEvent)] == [
+        UsageEvent(20, 0, True),
+        UsageEvent(20, 0, True),
+        UsageEvent(7, 1, True),
+        UsageEvent(7, 1, True),
     ]

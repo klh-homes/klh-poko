@@ -13,7 +13,7 @@ The [Phase 0–4 roadmap](docs/ARCHITECTURE.md#rollout-phases) summarizes each m
 ## Architecture at a Glance
 
 - **Fast Brain (Live Voice Adapter)**:
-  - **Gemini 4 Live** (`gemini-4-live`) uses `MINIMAL` thinking by default, with native `WHEN_IDLE` scheduling, context compression and session resumption. The server currently accepts one `GEMINI_API_KEY`. Routing across two Google Cloud projects is planned for Phase 3D.
+  - **Gemini 4 Live** (`gemini-4-live`) uses `MINIMAL` thinking by default, with native `WHEN_IDLE` scheduling, context compression and session resumption. Set `GEMINI_API_KEY` for one project. To balance new wakes by monthly token usage, set `GEMINI_SECONDARY_API_KEY` from a second Google Cloud project. Each awake conversation stays with its selected project while it is healthy. [Routing and recovery](docs/PHASE_3_HANDOFF.md#3d依-token-用量分配兩個-gemini-專案)
 - **小蝸 (one ACP session per concurrent job)**:
   - Homelab sets `POKO_BRAIN_ADAPTER=codex`, which selects **`codex-acp`** with Terra and medium effort. The bundled persona defaults to **`agy acp`** with Hydrogen and high effort when the environment override is absent.
   - Dynamically discovers ACP `configOptions` after `session/new` (sets `model`, re-reads choices, sets `thought_level` / `reasoning_effort`, verifies effective value).
