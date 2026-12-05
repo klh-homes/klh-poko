@@ -75,12 +75,14 @@ def test_load_repo_persona_and_build_workspace_view(tmp_path: Path) -> None:
     assert persona_from_settings.mcp_servers["ha-mcp"].url == "http://from-dotenv:9583/mcp"
     assert set(persona_from_settings.enabled_mcp_servers()) == {"ha-mcp"}
 
-    workspace = build_workspace_view(persona, tmp_path / "ws")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    # Existing deployments can have both roles in the generated instructions.
+    (workspace / "AGENTS.md").write_text(persona.soul_md + persona.agents_md, encoding="utf-8")
+    build_workspace_view(persona, workspace)
     agents_file = workspace / "AGENTS.md"
-    assert agents_file.exists()
-    combined = agents_file.read_text(encoding="utf-8")
-    assert "Poko" in combined
-    assert "小蝸" in combined
+    assert agents_file.read_text(encoding="utf-8").strip() == persona.agents_md.strip()
+    assert persona.soul_md.strip() in persona.build_live_system_instruction()
     assert (workspace / ".agents" / "skills").is_dir()
 
 

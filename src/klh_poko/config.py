@@ -104,12 +104,8 @@ class LoadedPersona(BaseModel):
         return "\n\n".join(p for p in parts if p)
 
     def build_brain_preamble(self) -> str:
-        """Full persona & operating guidance injected for slow-brain ACP jobs."""
-        parts = [
-            f"# Foreground Live assistant context\n\n{self.soul_md.strip()}",
-            self.agents_md.strip(),
-        ]
-        return "\n\n".join(p for p in parts if p)
+        """Instructions for the ACP agent executing an assigned task."""
+        return self.agents_md.strip()
 
     def enabled_mcp_servers(self) -> dict[str, McpServerEntry]:
         return {
@@ -269,7 +265,7 @@ def load_persona(
 def build_workspace_view(persona: LoadedPersona, target_dir: Path) -> Path:
     """Materialize a clean runtime workspace view for ACP CLIs.
 
-    Produces root ``AGENTS.md`` (combining SOUL.md + AGENTS.md) and ``.agents/skills/``
+    Produces the ACP agent's root ``AGENTS.md`` and ``.agents/skills/``
     without ever writing into the read-only persona source directory.
     """
     workspace = target_dir.resolve()
