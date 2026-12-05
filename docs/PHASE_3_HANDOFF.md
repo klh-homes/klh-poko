@@ -2,10 +2,10 @@
 
 **下一步是在單一房間驗收 3A。** 用 Linux 筆電和 USB 會議喇叭就能開始。先用已發布的 Hey Jarvis 建立收音、播音與休眠的基準，再用同一套測試驗收 Hey Poko。Phase 4 必須完成 Raspberry Pi 5 永久安裝、長時間運轉測試，以及在實際房間逐句辨認 Kirin、Lesley 或無法確認的說話者。[Phase 4 聲紋驗收條件](ARCHITECTURE.md#phase-4-speaker-identification)
 
-| 階段 | 交接時的狀態（v0.2.0） | 完成條件 |
+| 階段 | 交接時的狀態（v0.3.0） | 完成條件 |
 | --- | --- | --- |
 | 3A 單房喚醒與休眠 | Rust 衛星與伺服器已發布，待實機驗收 | 在預定使用距離可連說喚醒詞與指令、打斷回覆、追問、休眠，再次喚醒 |
-| 3B 自訂 Hey Poko | 待訓練與整合 | 兩位使用者在房間的命中與誤喚醒表現達到雙方接受的門檻，發行映像可重播驗證 |
+| 3B 自訂 Hey Poko | 錄音、換模型與離線評測工具已完成，待訓練與實測 | 兩位使用者在房間的命中與誤喚醒表現達到雙方接受的門檻，發行映像可重播驗證 |
 | 3C 多房間 | 選房與 Console 校準已通過離線驗證，待雙房實測 | 同一句只執行一次，兩房獨立請求可同時進行，回覆送回正確房間 |
 | 3D 雙 Gemini 專案 | 伺服器已支援雙專案，待真實專案驗收 | 依 Poko 的 token 用量分配新對話，同次喚醒固定專案，可續接的回合保留上下文 |
 
@@ -58,7 +58,7 @@ Rust 衛星已在裝置端執行 openWakeWord ONNX。待機握手已確認為 `a
 
 在 Poko 伺服器設定 `GEMINI_API_KEY`（`primary`）及來自另一個 Google Cloud 專案的 `GEMINI_SECONDARY_API_KEY`（`secondary`）。沿用單 key 設定時會直接連線。輪替同一專案的 key 時請保留其別名，讓帳本沿用該專案的歷史用量。[環境變數](../.env.example)
 
-以 owner 身分查詢 `GET /api/status` 的 `gemini_project_usage`。每個別名的 `actual` 是各回合已觀察到的 token 總數加總，`estimated` 是已結算但缺統計的估計量，`reserved` 是尚待統計的預留量。每次先預留 1,024 tokens，收到供應商統計後以同回合最高總量取代預留。成功連線後缺統計的回合以 1,024 結算，首次握手失敗則歸零。回合記入開始時的 UTC 月份。本機 POSIX volume 上的 `$POKO_STATE_DIR/gemini-usage.sqlite3` 保存帳目，伺服器重啟可結算遺留的預留。[帳本](../src/klh_poko/live/projects.py)
+以 owner 身分開啟 `/?usage` 可查看本月用量，也可查詢 `GET /api/status` 的 `gemini_project_usage`。每個別名的 `actual` 是各回合已觀察到的 token 總數加總，`estimated` 是已結算但缺統計的估計量，`reserved` 是尚待統計的預留量。每次先預留 1,024 tokens，收到供應商統計後以同回合最高總量取代預留。成功連線後缺統計的回合以 1,024 結算，首次握手失敗則歸零。回合記入開始時的 UTC 月份。本機 POSIX volume 上的 `$POKO_STATE_DIR/gemini-usage.sqlite3` 保存帳目，伺服器重啟可結算遺留的預留。[帳本](../src/klh_poko/live/projects.py)
 
 同專案失效的 handle 會以新 session 重試。遇 429 時該專案冷卻 60 秒，憑證被拒（401／403）則暫停使用直至服務完整重啟。切換專案時，新 session 可取得同一對話最近的文字及小蝸任務狀態。Gemini 未提供穩定的回合 ID，若續接時完整重播完全相同的回合，本機無法精確去重。這些數字適合比較 Poko 的負載，帳單仍以各專案的供應商紀錄為準。[連線策略](../src/klh_poko/live/routing.py) · [Gemini session resumption](https://ai.google.dev/gemini-api/docs/live-session#session-resumption)
 
