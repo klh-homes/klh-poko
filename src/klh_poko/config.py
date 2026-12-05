@@ -140,7 +140,8 @@ class ServerSettings(BaseSettings):
     poko_allowed_origins: list[str] = Field(default_factory=list)
     poko_wake_window_ms: int = Field(default=180, ge=0, le=1000)
 
-    gemini_api_key: str = ""
+    gemini_api_key: str = Field(default="", repr=False)
+    gemini_secondary_api_key: str = Field(default="", repr=False)
     openai_api_key: str = ""
 
     poko_brain_adapter: Literal["agy", "codex"] | None = None

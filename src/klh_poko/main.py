@@ -58,6 +58,8 @@ from klh_poko.home.ha_client import (
 )
 from klh_poko.live.base import LiveVoiceAdapter
 from klh_poko.live.gemini import GeminiLiveAdapter
+from klh_poko.live.projects import ProjectLedger
+from klh_poko.live.routing import ProjectRoute
 
 SESSION_COOKIE_NAME = "poko_session"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -166,8 +168,23 @@ def create_app(
     # Wire real adapters automatically when credentials are configured, while allowing
     # deterministic injection in L2/L3 tests.
     effective_live_factory = live_factory
-    if effective_live_factory is None and cfg.gemini_api_key:
-        api_key = cfg.gemini_api_key
+    project_keys = {
+        alias: key
+        for alias, key in (
+            ("primary", cfg.gemini_api_key),
+            ("secondary", cfg.gemini_secondary_api_key),
+        )
+        if key
+    }
+    project_ledger = None
+    if live_factory is None and len(project_keys) == 2:
+        if len(set(project_keys.values())) != len(project_keys):
+            raise ValueError("Use credentials from distinct Gemini projects for dual routing")
+        project_ledger = ProjectLedger(
+            cfg.poko_state_dir / "gemini-usage.sqlite3", tuple(project_keys)
+        )
+    elif live_factory is None and project_keys:
+        api_key = next(iter(project_keys.values()))
         effective_live_factory = lambda: GeminiLiveAdapter(api_key=api_key)  # noqa: E731
 
     effective_brain = brain_manager
@@ -211,6 +228,8 @@ def create_app(
         try:
             yield
         finally:
+            if project_ledger is not None:
+                project_ledger.close()
             if owned_ha_client is not None:
                 await owned_ha_client.aclose()
             if owned_ha_assist_mcp_client is not None:
@@ -260,7 +279,7 @@ def create_app(
             "wake_word": loaded_persona.config.wake_word,
             "live_provider": loaded_persona.config.live.provider,
             "live_model": loaded_persona.config.live.model,
-            "live_configured": effective_live_factory is not None,
+            "live_configured": effective_live_factory is not None or project_ledger is not None,
             "brain_adapter": loaded_persona.config.brain.default_adapter,
             "brain_model": brain.defaults_for(brain.default_adapter)[0],
             "ha_mode": loaded_persona.config.home.mode,
@@ -318,6 +337,11 @@ def create_app(
             "caller_role": role,
             "persona": loaded_persona.config.model_dump(),
             "enabled_mcp_servers": list(loaded_persona.enabled_mcp_servers().keys()),
+            **(
+                {"gemini_project_usage": project_ledger.snapshot()}
+                if role == "owner" and project_ledger is not None
+                else {}
+            ),
         }
 
     def require_calibration_owner(request: Request) -> None:
@@ -404,6 +428,13 @@ def create_app(
             ledger=ledger,
             transport=_WsClientTransport(ws),
             live_factory=effective_live_factory,
+            project_route=(
+                ProjectRoute(
+                    project_ledger, lambda alias: GeminiLiveAdapter(api_key=project_keys[alias])
+                )
+                if project_ledger is not None
+                else None
+            ),
             brain_manager=effective_brain,
             home_executor=effective_home,
             home_assist_mcp_executor=effective_home_assist_mcp,

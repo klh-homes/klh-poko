@@ -74,6 +74,19 @@ class GoAwayEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class UsageEvent:
+    """A snapshot for one generation request, or its start/completion without a total.
+
+    turn is a zero-based ordinal on this transport. None refers to the last
+    known turn before identifiable model content (including after resumption).
+    """
+
+    total_tokens: int | None = None
+    turn: int | None = None
+    turn_complete: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class ModelIdleEvent:
     pass
 
@@ -92,6 +105,7 @@ LiveEvent = (
     | ToolCallCancellationEvent
     | SessionResumptionEvent
     | GoAwayEvent
+    | UsageEvent
     | ModelIdleEvent
     | DisconnectedEvent
 )

@@ -26,6 +26,7 @@ from klh_poko.live.base import (
     ToolCallCancellationEvent,
     ToolCallEvent,
     TranscriptDeltaEvent,
+    UsageEvent,
 )
 
 
@@ -77,9 +78,38 @@ def build_gemini_live_connect_config(config: LiveSessionConfig) -> dict[str, Any
     return payload
 
 
-def translate_gemini_server_message(msg: Any) -> list[LiveEvent]:
+def translate_gemini_server_message(
+    msg: Any, *, turn: int | None = None, turn_started: bool = False
+) -> list[LiveEvent]:
     """Convert a raw ``google.genai`` Live server message into normalized ``LiveEvent``s."""
     events: list[LiveEvent] = []
+
+    content = getattr(msg, "server_content", None)
+    completed = bool(getattr(content, "turn_complete", False))
+    usage = getattr(msg, "usage_metadata", None)
+    if usage is not None or completed or turn_started:
+        # The SDK defines this as a generation-request total. Cached tokens
+        # and modality breakdowns overlap it. An incomplete report leaves the
+        # configured estimate in place until the provider supplies a total.
+        total = getattr(usage, "total_token_count", None)
+        if total is None and usage is not None:
+            subtotal = 0
+            for field in (
+                "prompt_token_count",
+                "response_token_count",
+                "tool_use_prompt_token_count",
+                "thoughts_token_count",
+            ):
+                value = getattr(usage, field, None)
+                if type(value) is not int or value < 0:
+                    break
+                subtotal += value
+            else:
+                total = subtotal
+        # Before connection-control events: a consumer may act on GoAway immediately.
+        events.append(
+            UsageEvent(total if type(total) is int and total >= 0 else None, turn, completed)
+        )
 
     resumption = getattr(msg, "session_resumption_update", None)
     if resumption is not None:
@@ -89,19 +119,6 @@ def translate_gemini_server_message(msg: Any) -> list[LiveEvent]:
                 resumable=bool(getattr(resumption, "resumable", False)),
             )
         )
-
-    go_away = getattr(msg, "go_away", None)
-    if go_away is not None:
-        time_left_raw = getattr(go_away, "time_left", None)
-        time_left: float | None = None
-        if isinstance(time_left_raw, int | float):
-            time_left = float(time_left_raw)
-        elif isinstance(time_left_raw, str) and time_left_raw.endswith("s"):
-            try:
-                time_left = float(time_left_raw[:-1])
-            except ValueError:
-                time_left = None
-        events.append(GoAwayEvent(time_left_seconds=time_left))
 
     tool_call = getattr(msg, "tool_call", None)
     if tool_call is not None:
@@ -120,12 +137,11 @@ def translate_gemini_server_message(msg: Any) -> list[LiveEvent]:
         if ids:
             events.append(ToolCallCancellationEvent(call_ids=ids))
 
-    server_content = getattr(msg, "server_content", None)
-    if server_content is not None:
-        if getattr(server_content, "interrupted", False):
+    if content is not None:
+        if getattr(content, "interrupted", False):
             events.append(InterruptedEvent())
 
-        grounding = getattr(server_content, "grounding_metadata", None)
+        grounding = getattr(content, "grounding_metadata", None)
         if grounding:
             queries = grounding.web_search_queries or []
             sources = [
@@ -142,7 +158,7 @@ def translate_gemini_server_message(msg: Any) -> list[LiveEvent]:
                     )
                 )
 
-        input_tx = getattr(server_content, "input_transcription", None)
+        input_tx = getattr(content, "input_transcription", None)
         if input_tx is not None and getattr(input_tx, "text", None):
             events.append(
                 TranscriptDeltaEvent(
@@ -152,7 +168,7 @@ def translate_gemini_server_message(msg: Any) -> list[LiveEvent]:
                 )
             )
 
-        output_tx = getattr(server_content, "output_transcription", None)
+        output_tx = getattr(content, "output_transcription", None)
         if output_tx is not None and getattr(output_tx, "text", None):
             events.append(
                 TranscriptDeltaEvent(
@@ -162,7 +178,7 @@ def translate_gemini_server_message(msg: Any) -> list[LiveEvent]:
                 )
             )
 
-        model_turn = getattr(server_content, "model_turn", None)
+        model_turn = getattr(content, "model_turn", None)
         if model_turn is not None:
             for part in getattr(model_turn, "parts", None) or []:
                 inline_data = getattr(part, "inline_data", None)
@@ -171,7 +187,7 @@ def translate_gemini_server_message(msg: Any) -> list[LiveEvent]:
                     if isinstance(data, bytes):
                         events.append(AudioDeltaEvent(pcm24k=data))
 
-        interaction_status = getattr(server_content, "interaction_status", None)
+        interaction_status = getattr(content, "interaction_status", None)
         status_value = (
             str(getattr(interaction_status, "value", interaction_status))
             if interaction_status is not None
@@ -180,8 +196,21 @@ def translate_gemini_server_message(msg: Any) -> list[LiveEvent]:
         if status_value is not None and status_value != "INTERACTION_STATUS_UNSPECIFIED":
             if status_value == "IDLE":
                 events.append(ModelIdleEvent())
-        elif getattr(server_content, "turn_complete", False):
+        elif getattr(content, "turn_complete", False):
             events.append(ModelIdleEvent())
+
+    go_away = getattr(msg, "go_away", None)
+    if go_away is not None:
+        time_left_raw = getattr(go_away, "time_left", None)
+        time_left: float | None = None
+        if isinstance(time_left_raw, int | float):
+            time_left = float(time_left_raw)
+        elif isinstance(time_left_raw, str) and time_left_raw.endswith("s"):
+            try:
+                time_left = float(time_left_raw[:-1])
+            except ValueError:
+                time_left = None
+        events.append(GoAwayEvent(time_left_seconds=time_left))
 
     return events
 
@@ -286,6 +315,11 @@ class GeminiLiveAdapter(LiveVoiceAdapter):
     async def events(self) -> AsyncIterator[LiveEvent]:
         if self._session is None:
             raise RuntimeError("GeminiLiveAdapter is not connected")
+        # turn_complete can occur inside an interaction. receive() and model
+        # idle are therefore not themselves generation-request identifiers.
+        turn: int | None = None
+        awaiting_turn = True
+        last_boundary: tuple[Any, Any] | None = None
         try:
             # google-genai's AsyncSession.receive() exits after each completed
             # interaction boundary; keep re-entering until the stream truly ends.
@@ -293,7 +327,32 @@ class GeminiLiveAdapter(LiveVoiceAdapter):
                 got_any = False
                 async for msg in self._session.receive():
                     got_any = True
-                    for event in translate_gemini_server_message(msg):
+                    content = getattr(msg, "server_content", None)
+                    boundary = (
+                        (content, getattr(msg, "usage_metadata", None))
+                        if getattr(content, "turn_complete", False)
+                        else None
+                    )
+                    # Some turns only produce a terminal message. An exact
+                    # repeat of that boundary without intervening generation
+                    # is ambiguous; conservatively keep it on the same turn.
+                    generated = (
+                        getattr(content, "model_turn", None) is not None
+                        or getattr(msg, "tool_call", None) is not None
+                        or (boundary is not None and last_boundary is not None)
+                    )
+                    repeated_boundary = boundary is not None and boundary == last_boundary
+                    started = awaiting_turn and generated and not repeated_boundary
+                    if started:
+                        turn = 0 if turn is None else turn + 1
+                        awaiting_turn = False
+                        last_boundary = None
+                    if boundary is not None:
+                        awaiting_turn = True
+                        last_boundary = boundary
+                    for event in translate_gemini_server_message(
+                        msg, turn=turn, turn_started=started
+                    ):
                         yield event
                 if not got_any:
                     break
