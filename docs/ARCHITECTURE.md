@@ -61,7 +61,7 @@ A satellite registers with `hello(mode="standby")` and sends `wake_detected` on 
 
 Every audio connection carries `caller_role` (`owner` | `guest`):
 - Authenticated Web Console (`POKO_OWNER_TOKEN` → HttpOnly Cookie) runs as `owner`.
-- Shared-room satellites authenticate with a guest token and use the guest HA allowlist. Phase 4 requires local speaker identification. The server continues to enforce tool permissions independently of the speaker match.
+- Shared-room satellites authenticate as `guest`. Their role permits delegation to 小蝸 by default and limits fast HA tools to the guest allowlist. Set `permissions.guest_can_delegate: false` to disable guest task tools. The server enforces these permissions independently of the speaker match.
 
 ### Phase 4 speaker identification
 

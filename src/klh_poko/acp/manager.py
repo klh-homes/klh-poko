@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from klh_poko import __version__
 from klh_poko.config import McpServerEntry
 
 EFFORT_OPTION_IDS = ("thought_level", "reasoning_effort", "effort")
@@ -151,7 +152,7 @@ class AcpSession:
         process: asyncio.subprocess.Process,
         permission_timeout_seconds: float = 5.0,
         client_name: str = "klh-poko",
-        client_version: str = "0.1.0",
+        client_version: str = __version__,
     ) -> None:
         if process.stdin is None or process.stdout is None:
             raise RuntimeError("ACP subprocess must be spawned with piped stdin and stdout")

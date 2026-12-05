@@ -12,7 +12,7 @@ Download the satellite's `compose.yaml` from the [matching server release](https
 | --- | --- |
 | `POKO_WS_URL` | The server endpoint, for example `wss://poko.klh.homes/ws/audio` |
 | `POKO_SATELLITE_ID` | A stable device name, for example `living-room` |
-| `POKO_SATELLITE_TOKEN` | The server's satellite bearer token. It grants the configured guest role. |
+| `POKO_SATELLITE_TOKEN` | The server's satellite bearer token. The server grants the guest role, which can delegate tasks to 小蝸 by default. |
 | `POKO_SATELLITE_VERSION` | The exact release tag, for example `v0.1.0` |
 | `AUDIO_GID` | Numeric group owning the audio device, e.g. from `stat -c %g /dev/snd/controlC0` |
 

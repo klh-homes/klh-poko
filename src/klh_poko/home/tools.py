@@ -101,7 +101,7 @@ def build_live_tool_declarations(
                     name="delegate_task",
                     description=(
                         "Delegate to 小蝸 (ACP) for household memory, explicit 小蝸/慢腦 requests "
-                        "or an owner's HA goal beyond Assist or left incomplete. Include the goal, "
+                        "or a caller's HA goal beyond Assist or left incomplete. Include the goal, "
                         "attempted tool arguments and results. Verify uncertain effects before "
                         "acting. Respect refusals and caller permissions. Confirm on accepted. "
                         "For progress or results call check_task_status."

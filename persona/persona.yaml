@@ -43,7 +43,7 @@ home:
   allowlisted_entities: []
 
 permissions:
-  guest_can_delegate: false
+  guest_can_delegate: true
   guest_allowlisted_domains:
     - light
     - scene

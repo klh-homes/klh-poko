@@ -53,7 +53,7 @@ class ConversationCoordinator:
         sink: ConversationSink,
         ledger: TaskLedger | None = None,
         idle_timeout_seconds: float = 30.0,
-        guest_can_delegate: bool = False,
+        guest_can_delegate: bool = True,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.conversation_id = conversation_id

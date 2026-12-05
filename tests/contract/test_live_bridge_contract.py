@@ -168,7 +168,10 @@ async def _wait_for(predicate: Any, *, max_seconds: float = 5.0) -> None:
             await asyncio.sleep(0.01)
 
 
-async def test_phase1_milestone_second_command_reconnect_and_idle_delivery(tmp_path: Path) -> None:
+@pytest.mark.parametrize("caller_role", ["owner", "guest"])
+async def test_phase1_milestone_second_command_reconnect_and_idle_delivery(
+    tmp_path: Path, caller_role: CallerRole
+) -> None:
     persona = load_persona(REPO_PERSONA, env={})
     ledger = TaskLedger()
     transport = _RecordingTransport()
@@ -187,7 +190,7 @@ async def test_phase1_milestone_second_command_reconnect_and_idle_delivery(tmp_p
     )
     bridge = ConversationBridge(
         conversation_id="c-milestone",
-        caller_role="owner",
+        caller_role=caller_role,
         persona=persona,
         ledger=ledger,
         transport=transport,
@@ -201,6 +204,10 @@ async def test_phase1_milestone_second_command_reconnect_and_idle_delivery(tmp_p
         await bridge.wake()
         assert len(adapters) == 1
         live1 = adapters[0]
+
+        assert live1.config is not None
+        task_tools = {"delegate_task", "check_task_status", "cancel_task"}
+        assert task_tools <= {tool.name for tool in live1.config.tools}
 
         # 1. Delegate slow background ACP job while user speaks.
         loud_pcm = b"\xe8\x03" * (INPUT_FRAME_BYTES // 2)
@@ -661,7 +668,8 @@ async def test_bridge_explicit_cancel_and_guest_delegation_guard(tmp_path: Path)
     finally:
         await ack_bridge.close()
 
-    # Guest is denied delegation with zero ACP processes spawned.
+    # An explicit opt-out denies delegation before spawning an ACP process.
+    persona.config.permissions.guest_can_delegate = False
     guest_live = ScriptedFakeLiveAdapter(2)
     guest_bridge = ConversationBridge(
         conversation_id="c-guest",
@@ -1176,10 +1184,10 @@ async def test_bridge_wires_ha_native_mcp_fast_tools_and_executes_calls() -> Non
         assert live2.config is not None
         guest_names = {t.name for t in live2.config.tools}
         assert "intent__HassListAddItem" not in guest_names
-        assert "delegate_task" not in guest_names
+        assert "delegate_task" in guest_names
         assert "intent__HassTurnOff" in guest_names
 
-        # Upgrade Guest -> Owner restores Owner-only Assist tools and delegate_task immediately.
+        # Upgrade Guest -> Owner restores Owner-only Assist tools immediately.
         await bridge.apply_runtime_override(RuntimeOverrideMessage(simulated_role="owner"))
         assert len(adapters) == 3
         live3 = adapters[2]
@@ -1281,7 +1289,7 @@ async def test_bridge_role_change_during_reconnect_handshake_refreshes_session()
         await bridge.apply_runtime_override(RuntimeOverrideMessage(simulated_role="guest"))
 
         # Release the paused Owner handshake -> bridge MUST discard adapter #2 and open
-        # a fresh non-resumed Guest adapter #3 without delegate_task or owner-only tools!
+        # a fresh non-resumed Guest adapter #3 with guest permissions.
         release_connect.set()
         await _wait_for(lambda: len(adapters) == 3 and not bridge._reconnecting)
         live3 = adapters[2]
@@ -1289,7 +1297,7 @@ async def test_bridge_role_change_during_reconnect_handshake_refreshes_session()
         assert live3.config is not None
         assert live3.config.resumption_handle is None
         final_tool_names = {t.name for t in live3.config.tools}
-        assert "delegate_task" not in final_tool_names
+        assert "delegate_task" in final_tool_names
         assert "todo__HassListAddItem" not in final_tool_names
         assert "light__HassLightSet" in final_tool_names
         assert "homeassistant__GetLiveContext" in final_tool_names
@@ -1368,9 +1376,12 @@ async def test_wake_delivers_each_retained_outcome_only_after_its_playback_ack()
         await bridge.close()
 
 
-@pytest.mark.parametrize("caller_role", ["owner", "guest"])
-async def test_assist_failure_preserves_attempt_and_owner_handoff_guidance(
-    caller_role: CallerRole, tmp_path: Path
+@pytest.mark.parametrize(
+    ("caller_role", "guest_can_delegate", "expect_handoff"),
+    [("owner", False, True), ("guest", True, True), ("guest", False, False)],
+)
+async def test_assist_failure_preserves_attempt_and_handoff_guidance(
+    caller_role: CallerRole, guest_can_delegate: bool, expect_handoff: bool, tmp_path: Path
 ) -> None:
     class FailedAssist:
         last_discovery_error = None
@@ -1384,10 +1395,12 @@ async def test_assist_failure_preserves_attempt_and_owner_handoff_guidance(
             return {"ok": False, "error": "Timed out waiting for device confirmation"}
 
     live = ScriptedFakeLiveAdapter(1)
+    persona = load_persona(REPO_PERSONA, env={})
+    persona.config.permissions.guest_can_delegate = guest_can_delegate
     bridge = ConversationBridge(
         conversation_id="assist-failure",
         caller_role=caller_role,
-        persona=load_persona(REPO_PERSONA, env={}),
+        persona=persona,
         ledger=TaskLedger(),
         transport=_RecordingTransport(),
         live_factory=lambda: live,
@@ -1406,7 +1419,7 @@ async def test_assist_failure_preserves_attempt_and_owner_handoff_guidance(
         result = response["result"]
         assert not result["ok"]
         assert "device confirmation" in result["error"]
-        if caller_role == "owner":
+        if expect_handoff:
             assert "delegate_task" in result["instruction"]
             assert "side effects" in result["instruction"]
         else:
