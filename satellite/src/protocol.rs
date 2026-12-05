@@ -1,6 +1,9 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+pub const SIGNATURE_FRAMES: usize = 32;
+pub type WakeSignature = [[u8; 4]; SIGNATURE_FRAMES];
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MicFrame(pub [i16; 320]);
 
@@ -59,6 +62,8 @@ pub enum ClientEvent<'a> {
     },
     WakeDetected {
         confidence: f32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signature: Option<WakeSignature>,
     },
     BargeIn {
         played_sample_pos: u64,
@@ -73,6 +78,7 @@ pub enum ClientEvent<'a> {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerEvent {
+    WakeSuppressed,
     State {
         awake: bool,
         stream_epoch: u32,
@@ -90,6 +96,19 @@ pub enum ServerEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_signature_is_omitted_from_wake() {
+        let wake = ClientEvent::WakeDetected {
+            confidence: 0.75,
+            signature: None,
+        };
+        assert_eq!(
+            serde_json::to_value(wake).unwrap(),
+            serde_json::json!({"type": "wake_detected", "confidence": 0.75})
+        );
+    }
+
     #[test]
     fn wire_matches_python_struct_and_pcm_endianness() {
         let wire = MicFrame([0x1234; 320]).encode(1, 2);

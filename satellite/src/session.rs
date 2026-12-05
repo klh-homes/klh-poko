@@ -9,8 +9,9 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 use webrtc_vad::{SampleRate, Vad, VadMode};
 
 use crate::{
-    audio::{Ack, Output},
-    protocol::{ClientEvent, MicFrame, ServerEvent, SpeakerFrame},
+    audio::{Ack, CapturedFrame, Output},
+    protocol::{ClientEvent, ServerEvent, SpeakerFrame},
+    signature::SignatureHistory,
     wake::WakeDetector,
 };
 
@@ -34,11 +35,12 @@ impl Session<'_> {
         &mut self,
         socket: &mut WebSocketStream<S>,
         speaker: &mut impl Output,
-        mut mic: mpsc::Receiver<MicFrame>,
+        mut mic: mpsc::Receiver<CapturedFrame>,
         mut acks: watch::Receiver<Ack>,
     ) -> Result<()> {
         let mut mode = Mode::Standby;
         let mut buffer = VecDeque::new();
+        let mut signature = SignatureHistory::new();
         let mut epoch = 0;
         let mut seq = 0_u32;
         let mut waiting_flush = false;
@@ -55,11 +57,17 @@ impl Session<'_> {
         loop {
             tokio::select! {
                 frame = mic.recv() => {
-                    let Some(frame) = frame else { break };
+                    let Some(CapturedFrame { pcm: frame, interrupted }) = frame else { break };
                     match mode {
                         Mode::Standby => {
                             if speaker.status().0 {
+                                signature.clear();
                                 continue;
+                            }
+                            if interrupted {
+                                signature.clear();
+                            } else {
+                                signature.push(&frame);
                             }
                             let score = self.detector.score(&frame)?;
                             if buffer.len() == 12 {
@@ -68,7 +76,10 @@ impl Session<'_> {
                             buffer.push_back(frame);
                             if let Some(confidence) = score.filter(|s| *s >= self.threshold) {
                                 mode = Mode::Connecting;
-                                send(socket, ClientEvent::WakeDetected { confidence }).await?;
+                                send(socket, ClientEvent::WakeDetected {
+                                    confidence,
+                                    signature: signature.take(),
+                                }).await?;
                             }
                         }
                         Mode::Connecting => {
@@ -116,6 +127,16 @@ impl Session<'_> {
                             }
                         }
                         Message::Text(text) => match serde_json::from_str::<ServerEvent>(&text)? {
+                            ServerEvent::WakeSuppressed => {
+                                if mode == Mode::Connecting {
+                                    buffer.clear();
+                                    // Frames still in the capture queue also belong to the
+                                    // discarded candidate. Never feed them back into detection.
+                                    while mic.try_recv().is_ok() {}
+                                    self.detector.reset()?;
+                                    mode = Mode::Standby;
+                                }
+                            }
                             ServerEvent::Flush { stream_epoch } => {
                                 epoch = stream_epoch;
                                 speaker.flush(epoch)?;
@@ -143,6 +164,7 @@ impl Session<'_> {
                             ServerEvent::SleepNotice { pending_tasks } => {
                                 mode = Mode::Standby;
                                 buffer.clear();
+                                signature.clear();
                                 self.detector.reset()?;
                                 let clip = if pending_tasks {
                                     "sleep-busy.wav"
@@ -191,7 +213,7 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{protocol::SpeakerFrame, recording};
+    use crate::{protocol::MicFrame, recording};
     use serde_json::{Value, json};
     use std::{path::PathBuf, time::Duration};
     use tokio::{
@@ -233,8 +255,44 @@ mod tests {
             .unwrap();
     }
 
+    async fn fence(ws: &mut WebSocketStream<DuplexStream>) {
+        ws.send(Message::Ping(vec![1].into())).await.unwrap();
+        assert!(matches!(
+            ws.next().await.unwrap().unwrap(),
+            Message::Pong(_)
+        ));
+    }
+
+    fn captured(frame: &MicFrame) -> CapturedFrame {
+        CapturedFrame {
+            pcm: frame.clone(),
+            interrupted: false,
+        }
+    }
+
+    async fn recorded_wake(
+        peer: &mut WebSocketStream<DuplexStream>,
+        tx: &mpsc::Sender<CapturedFrame>,
+        frames: &[MicFrame],
+        gap: Option<usize>,
+    ) -> Value {
+        // The original Python detector first crossed 0.5 on frame 92.
+        for (i, frame) in frames[..92].iter().enumerate() {
+            tx.send(CapturedFrame {
+                pcm: frame.clone(),
+                interrupted: gap == Some(i),
+            })
+            .await
+            .unwrap();
+        }
+        let wake = event(peer).await;
+        assert_eq!(wake["type"], "wake_detected");
+        assert!((wake["confidence"].as_f64().unwrap() - 0.757).abs() < 0.03);
+        wake
+    }
+
     #[tokio::test]
-    async fn recorded_wake_preserves_command_and_rearms_after_sleep() {
+    async fn recorded_wake_preserves_command_and_rearms_after_suppression_and_sleep() {
         let dir = PathBuf::from(
             std::env::var_os("POKO_ASSET_DIR").unwrap_or_else(|| "/opt/poko/assets".into()),
         );
@@ -263,17 +321,33 @@ mod tests {
                 event(&mut peer).await,
                 json!({"type":"hello","satellite_id":"room","mode":"standby"})
             );
+            let losing_wake = recorded_wake(&mut peer, &tx, &frames, Some(60)).await;
+            assert!(losing_wake.get("signature").is_none());
+            for frame in &frames[92..] {
+                tx.send(captured(frame)).await.unwrap();
+            }
+            // Wait until the losing command is buffered. Also put a recognizable
+            // wake in the capture queue at the instant the suppression arrives.
+            drop(tx.reserve_many(tx.max_capacity()).await.unwrap());
+            for frame in &frames[..92] {
+                tx.try_send(captured(frame)).unwrap();
+            }
+            reply(&mut peer, json!({"type":"wake_suppressed"})).await;
+            fence(&mut peer).await;
+            drop(tx.reserve_many(tx.max_capacity()).await.unwrap());
+            fence(&mut peer).await;
+
             let mut sequence = 0;
+            let mut history = SignatureHistory::new();
+            for frame in &frames[60..92] {
+                history.push(frame);
+            }
+            let expected_signature = json!(history.take().unwrap());
             for epoch in 0..2 {
-                // The original Python detector first crossed 0.5 on frame 92 of this recording.
-                for frame in &frames[..92] {
-                    tx.send(frame.clone()).await.unwrap();
-                }
-                let wake = event(&mut peer).await;
-                assert_eq!(wake["type"], "wake_detected");
-                assert!((wake["confidence"].as_f64().unwrap() - 0.757).abs() < 0.03);
+                let wake = recorded_wake(&mut peer, &tx, &frames, None).await;
+                assert_eq!(wake["signature"], expected_signature);
                 for frame in &frames[92..] {
-                    tx.send(frame.clone()).await.unwrap();
+                    tx.send(captured(frame)).await.unwrap();
                 }
                 reply(
                     &mut peer,
@@ -285,6 +359,11 @@ mod tests {
                     let bytes = peer.next().await.unwrap().unwrap().into_data();
                     assert_eq!(&bytes[..], &frame.encode(epoch, sequence));
                     sequence += 1;
+                }
+                if epoch == 0 {
+                    // A suppression outside the candidate handshake has no effect.
+                    reply(&mut peer, json!({"type":"wake_suppressed"})).await;
+                    fence(&mut peer).await;
                 }
                 // Output frames from a previous epoch must never reach the DAC.
                 for output_epoch in [epoch + 5, epoch] {
@@ -318,11 +397,7 @@ mod tests {
                 )
                 .await;
                 // A ping/pong fences the preceding control events before the next wake.
-                peer.send(Message::Ping(vec![1].into())).await.unwrap();
-                assert!(matches!(
-                    peer.next().await.unwrap().unwrap(),
-                    Message::Pong(_)
-                ));
+                fence(&mut peer).await;
             }
             peer.close(None).await.unwrap();
         };

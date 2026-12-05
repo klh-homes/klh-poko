@@ -46,7 +46,7 @@ A satellite registers with `hello(mode="standby")` and sends `wake_detected` on 
 | Direction | JSON messages |
 | --- | --- |
 | Client → server | `hello`, `wake_detected`, `barge_in`, `playback_ack`, `cancel_task`, `sleep`, `runtime_override` |
-| Server → client | `state`, `flush`, `transcript`, `task_ledger`, `search_grounding`, `sleep_notice` (standby satellite) |
+| Server → client | `state`, `flush`, `transcript`, `task_ledger`, `search_grounding`, `sleep_notice` and `wake_suppressed` (standby satellite) |
 
 ## Persona & ACP Isolation
 

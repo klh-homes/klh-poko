@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import secrets
 import uuid
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,8 @@ from fastapi import (
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
+from starlette.requests import HTTPConnection
+from starlette.types import Message
 
 from klh_poko import __version__
 from klh_poko.acp.agy import AgyAcpLauncher
@@ -41,7 +44,9 @@ from klh_poko.audio.protocol import (
 )
 from klh_poko.config import LoadedPersona, ServerSettings, build_workspace_view, load_persona
 from klh_poko.conversation.bridge import ConversationBridge
+from klh_poko.conversation.calibration import ArbitrationSettings, CalibrationStore
 from klh_poko.conversation.ledger import CallerRole, TaskLedger
+from klh_poko.conversation.rooms import RoomArbiter
 from klh_poko.home.ha_assist_mcp import (
     HomeAssistantAssistMcpClient,
     HomeAssistMcpExecutor,
@@ -69,16 +74,13 @@ def truncate_ws_close_reason(reason: str, max_bytes: int = WS_MAX_CLOSE_REASON_B
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
-def is_ws_origin_allowed(
-    ws: WebSocket,
+def is_console_origin_allowed(
+    request: HTTPConnection,
     *,
     allowed_origins: list[str] | None = None,
 ) -> bool:
-    """Validate browser ``Origin`` header against console origin (or explicit allowlist).
-
-    Native non-browser satellite clients omit ``Origin`` and authenticate via Bearer token.
-    """
-    origin = ws.headers.get("origin")
+    """Compare a browser Origin with the public Console origin behind the reverse proxy."""
+    origin = request.headers.get("origin")
     if origin is None:
         return True
 
@@ -87,16 +89,16 @@ def is_ws_origin_allowed(
         if normalized in {o.strip().rstrip("/").lower() for o in allowed_origins}:
             return True
 
-    fwd_proto = ws.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+    fwd_proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
     if fwd_proto in ("http", "https"):
         scheme = fwd_proto
     else:
-        scheme = "https" if ws.url.scheme == "wss" else "http"
+        scheme = "https" if request.url.scheme in ("https", "wss") else "http"
 
     host = (
-        ws.headers.get("x-forwarded-host", "").split(",", 1)[0].strip()
-        or ws.headers.get("host", "").strip()
-        or ws.url.netloc
+        request.headers.get("x-forwarded-host", "").split(",", 1)[0].strip()
+        or request.headers.get("host", "").strip()
+        or request.url.netloc
     ).lower()
     expected = f"{scheme}://{host}"
     return normalized == expected
@@ -217,6 +219,9 @@ def create_app(
     app = FastAPI(title="klh-poko", version=__version__, lifespan=lifespan)
     owner_sessions: set[str] = set()
     ledger = TaskLedger()
+    calibration = CalibrationStore(cfg.poko_state_dir, cfg.poko_wake_window_ms)
+    room_arbiter = RoomArbiter(cfg.poko_wake_window_ms)
+    room_arbiter.settings = calibration.load()
 
     app.state.settings = cfg
     app.state.persona = loaded_persona
@@ -228,8 +233,9 @@ def create_app(
         *,
         session_cookie: str | None,
         auth_header: str | None,
+        allow_dev: bool = True,
     ) -> CallerRole | None:
-        if cfg.poko_insecure_dev_mode:
+        if allow_dev and cfg.poko_insecure_dev_mode:
             return "owner"
 
         if session_cookie and session_cookie in owner_sessions:
@@ -272,6 +278,8 @@ def create_app(
 
     @app.post("/api/login")
     async def login(body: LoginRequest, response: Response, request: Request) -> dict[str, Any]:
+        if not is_console_origin_allowed(request):
+            raise HTTPException(status_code=403, detail="Cross-origin login rejected")
         if not cfg.poko_owner_token:
             raise HTTPException(
                 status_code=503,
@@ -312,9 +320,68 @@ def create_app(
             "enabled_mcp_servers": list(loaded_persona.enabled_mcp_servers().keys()),
         }
 
+    def require_calibration_owner(request: Request) -> None:
+        auth = request.headers.get("authorization")
+        role = resolve_role(
+            session_cookie=request.cookies.get(SESSION_COOKIE_NAME),
+            auth_header=auth,
+            allow_dev=False,
+        )
+        if role != "owner":
+            raise HTTPException(status_code=401 if role is None else 403, detail="Owner required")
+        if request.method != "GET":
+            # Browsers attach Origin to these methods. A native client may omit it
+            # only when it explicitly presents the owner bearer credential.
+            if not is_console_origin_allowed(request) or (
+                request.headers.get("origin") is None
+                and resolve_role(session_cookie=None, auth_header=auth, allow_dev=False) != "owner"
+            ):
+                raise HTTPException(status_code=403, detail="Same-origin owner request required")
+
+    def calibration_status(response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "settings": room_arbiter.settings.model_dump(),
+            "defaults": calibration.defaults.model_dump(),
+            "recent": list(room_arbiter.recent),
+        }
+
+    def save_calibration(settings: ArbitrationSettings) -> None:
+        try:
+            calibration.save(settings)
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="Could not save room settings") from exc
+        room_arbiter.settings = settings
+
+    @app.get("/api/room-arbitration")
+    async def get_calibration(request: Request, response: Response) -> dict[str, Any]:
+        require_calibration_owner(request)
+        return calibration_status(response)
+
+    @app.put("/api/room-arbitration")
+    async def set_calibration(request: Request, response: Response) -> dict[str, Any]:
+        require_calibration_owner(request)
+        try:
+            settings = ArbitrationSettings.model_validate_json(await request.body())
+        except ValidationError as exc:
+            # Invalid nonfinite numbers cannot themselves be serialized into a JSON response.
+            error = exc.errors(include_input=False, include_url=False)[0]
+            field = ".".join(map(str, error["loc"]))
+            raise HTTPException(422, detail=f"{field} {error['msg']}".strip()) from exc
+        if settings.model_fields_set != set(ArbitrationSettings.model_fields):
+            raise HTTPException(422, detail="Supply all five room arbitration settings")
+        save_calibration(settings)
+        return calibration_status(response)
+
+    @app.delete("/api/room-arbitration")
+    async def reset_calibration(request: Request, response: Response) -> dict[str, Any]:
+        require_calibration_owner(request)
+        save_calibration(calibration.defaults)
+        return calibration_status(response)
+
     @app.websocket("/ws/audio")
     async def ws_audio(ws: WebSocket) -> None:
-        if not is_ws_origin_allowed(ws, allowed_origins=cfg.poko_allowed_origins):
+        if not is_console_origin_allowed(ws, allowed_origins=cfg.poko_allowed_origins):
             await ws.close(code=WS_CLOSE_UNAUTHORIZED, reason="Cross-origin WebSocket rejected")
             return
 
@@ -343,9 +410,27 @@ def create_app(
         )
         await bridge.start()
 
+        decision: asyncio.Future[bool] | None = None
+        incoming: asyncio.Task[Message] | None = None
         try:
             while True:
-                msg = await ws.receive()
+                if decision is not None:
+                    # Keep reading so a disconnect or sleep can withdraw the candidate.
+                    if incoming is None:
+                        incoming = asyncio.create_task(ws.receive())
+                    done, _ = await asyncio.wait(
+                        (incoming, decision), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if incoming not in done:
+                        selected = decision.result()
+                        decision = None
+                        if selected:
+                            await bridge.wake()
+                        else:
+                            await ws.send_json({"type": "wake_suppressed"})
+                        continue
+                msg = await incoming if incoming is not None else await ws.receive()
+                incoming = None
                 if msg["type"] == "websocket.disconnect":
                     break
                 if msg.get("bytes") is not None:
@@ -372,10 +457,17 @@ def create_app(
 
                     if msg_type == "hello":
                         hello = HelloMessage.model_validate(payload)
+                        room_arbiter.withdraw(conv_id)
+                        decision = None
+                        if hello.mode == "standby":
+                            room_arbiter.register(conv_id, hello.satellite_id)
                         await bridge.hello(hello)
                     elif msg_type == "wake_detected":
-                        WakeDetectedMessage.model_validate(payload)
-                        await bridge.wake()
+                        wake = WakeDetectedMessage.model_validate(payload)
+                        if decision is None and not bridge.coordinator.awake:
+                            decision = room_arbiter.offer(conv_id, wake)
+                            if decision is None:
+                                await bridge.wake()
                     elif msg_type == "barge_in":
                         bi = BargeInMessage.model_validate(payload)
                         await bridge.handle_barge_in(played_sample_pos=bi.played_sample_pos)
@@ -391,6 +483,10 @@ def create_app(
                         await bridge.handle_cancel_task(ct.task_id)
                     elif msg_type == "sleep":
                         SleepRequestMessage.model_validate(payload)
+                        if decision is not None:
+                            room_arbiter.cancel_offer(conv_id)
+                            decision = None
+                            await ws.send_json({"type": "wake_suppressed"})
                         await bridge.sleep()
                     elif msg_type == "runtime_override":
                         ov = RuntimeOverrideMessage.model_validate(payload)
@@ -406,6 +502,11 @@ def create_app(
         except WebSocketDisconnect:
             pass
         finally:
+            room_arbiter.withdraw(conv_id)
+            if incoming is not None:
+                incoming.cancel()
+                with suppress(asyncio.CancelledError, WebSocketDisconnect):
+                    await incoming
             await bridge.close()
 
     if web_dir is not None:

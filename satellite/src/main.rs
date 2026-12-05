@@ -1,6 +1,7 @@
 mod audio;
 mod protocol;
 mod session;
+mod signature;
 mod wake;
 
 use anyhow::{Context, Result, bail, ensure};

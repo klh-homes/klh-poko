@@ -6,7 +6,7 @@ import array
 import math
 import struct
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -160,9 +160,16 @@ class HelloMessage(BaseModel):
     mode: Literal["raw", "woke", "standby"] = "woke"
 
 
+type BandLevel = Annotated[int, Field(strict=True, ge=0, le=255)]
+type WakeSignature = Annotated[
+    list[tuple[BandLevel, BandLevel, BandLevel, BandLevel]], Field(min_length=32, max_length=32)
+]
+
+
 class WakeDetectedMessage(BaseModel):
     type: Literal["wake_detected"] = "wake_detected"
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    signature: WakeSignature | None = None
 
 
 class BargeInMessage(BaseModel):
