@@ -1,0 +1,91 @@
+name: Poko images
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/images.yaml'
+      - '.github/scripts/check-server-image.sh'
+      - 'Dockerfile'
+      - 'Dockerfile.dockerignore'
+      - 'LICENSE'
+      - 'README.md'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'src/**'
+      - 'web/**'
+      - 'persona/**'
+      - 'satellite/**'
+      - 'tests/fixtures/satellite/**'
+  release:
+    types: [published]
+
+jobs:
+  image:
+    name: ${{ matrix.image }} (linux/${{ matrix.arch }})
+    if: github.event_name == 'pull_request' || startsWith(github.event.release.tag_name, 'v')
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - { image: klh-poko, arch: amd64, runner: ubuntu-24.04, dockerfile: Dockerfile, target: server }
+          - { image: klh-poko-satellite, arch: amd64, runner: ubuntu-24.04, dockerfile: satellite/Dockerfile, target: satellite }
+          - { image: klh-poko-satellite, arch: arm64, runner: ubuntu-24.04-arm, dockerfile: satellite/Dockerfile, target: satellite }
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build native image
+        run: |
+          docker build --platform "linux/$ARCH" --target "${{ matrix.target }}" -f "${{ matrix.dockerfile }}" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE:test" .
+      - name: Check server health, ACP tools and persona
+        if: matrix.target == 'server'
+        run: bash .github/scripts/check-server-image.sh "$IMAGE:test"
+      - name: Replay recorded wake word
+        if: matrix.target == 'satellite'
+        run: |
+          docker run --rm -v "$PWD/tests/fixtures/satellite:/fixtures:ro" "$IMAGE:test" \
+            --replay /fixtures/hey-jarvis-command.wav
+      - if: github.event_name == 'release'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Stage the tested image
+        if: github.event_name == 'release'
+        run: |
+          docker tag "$IMAGE:test" "$IMAGE:$GITHUB_SHA-$ARCH"
+          docker push "$IMAGE:$GITHUB_SHA-$ARCH"
+
+  publish:
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')
+    needs: image
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish both release tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          SERVER: ghcr.io/${{ github.repository_owner }}/klh-poko
+          SATELLITE: ghcr.io/${{ github.repository_owner }}/klh-poko-satellite
+        run: |
+          docker buildx imagetools create --prefer-index=false -t "$SERVER:$TAG" "$SERVER:$GITHUB_SHA-amd64"
+          docker buildx imagetools create -t "$SATELLITE:$TAG" "$SATELLITE:$GITHUB_SHA-amd64" "$SATELLITE:$GITHUB_SHA-arm64"
+          docker buildx imagetools inspect --raw "$SATELLITE:$TAG" | jq -e '
+            [.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]
+          '
+          gh release upload "$TAG" satellite/compose.yaml --clobber

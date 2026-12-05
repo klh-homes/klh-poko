@@ -20,7 +20,7 @@ COPY satellite/src ./src
 COPY tests/fixtures/satellite /src/tests/fixtures/satellite
 RUN cargo fmt --check && cargo test --locked --release && cargo build --locked --release
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS satellite
 RUN apt-get update && apt-get install -y --no-install-recommends libportaudio2 libasound2-plugins ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=assets /opt/poko /opt/poko

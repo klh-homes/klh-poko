@@ -1,0 +1,12 @@
+**
+!LICENSE
+!README.md
+!pyproject.toml
+!uv.lock
+!src/
+!src/**
+!web/
+!web/**
+!persona/
+!persona/**
+**/__pycache__/

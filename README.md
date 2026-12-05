@@ -34,7 +34,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design and rollo
 
 Set `HINDSIGHT_MCP_URL` to the Streamable HTTP endpoint already scoped to the `shared-poko` bank, and `HINDSIGHT_MCP_TOKEN` to the household bearer. Both settings enable the optional `hindsight` server for 小蝸. The independent community HA server uses `HA_MCP_URL` and `HA_MCP_TOKEN`.
 
-The persona ships `skills/poko-family-memory/SKILL.md`. To supply HA best practices, mount the complete skill directory, including its references, read-only at `/persona/skills/home-assistant-best-practices` before startup. Both adapters use the generated workspace and receive the same enabled MCP servers in ACP `session/new`. ACP children create private files and run with dedicated, owner-accessible HOME directories.
+The persona ships `skills/poko-family-memory/SKILL.md`. The server release image also includes the HA best-practices skill. For a local development image, mount the complete skill directory, including its references, read-only at `/persona/skills/home-assistant-best-practices` before startup. Both adapters use the generated workspace and receive the same enabled MCP servers in ACP `session/new`. ACP children create private files and run with dedicated, owner-accessible HOME directories.
 
 ## Quickstart (Local Dev)
 
@@ -46,6 +46,17 @@ uv sync --group dev
 uv run pytest
 uv run klh-poko
 ```
+
+## Release images
+
+A published GitHub Release with a `v` tag builds and tests the following images on native runners. Both images receive the same version tag after all three builds pass.
+
+| Image | Linux platforms |
+| --- | --- |
+| `ghcr.io/klh-homes/klh-poko` | amd64 |
+| `ghcr.io/klh-homes/klh-poko-satellite` | amd64, arm64 |
+
+For example, given a published `v0.1.0` release, Homelab can use `image: ghcr.io/klh-homes/klh-poko:v0.1.0` in Compose. Keep the server environment and the existing `poko_state:/state` volume to reuse ACP logins. The image runs as UID 1000 and includes Codex, codex-acp, agy, the packaged persona and its skills. On the satellite, use the matching release's `compose.yaml` and set `POKO_SATELLITE_VERSION` to the same tag.
 
 ## Local wake-word satellite
 
