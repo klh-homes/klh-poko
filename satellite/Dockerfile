@@ -24,7 +24,7 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends libportaudio2 libasound2-plugins ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=assets /opt/poko /opt/poko
-COPY --from=build /src/satellite/target/release/poko-satellite /usr/local/bin/
+COPY --from=build /src/satellite/target/release/klh-poko-satellite /usr/local/bin/
 ENV ORT_DYLIB_PATH=/opt/poko/lib/libonnxruntime.so
 USER 65532:65532
-ENTRYPOINT ["poko-satellite"]
+ENTRYPOINT ["klh-poko-satellite"]

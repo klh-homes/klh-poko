@@ -1,6 +1,6 @@
 services:
-  poko-satellite:
-    image: ghcr.io/klh-homes/poko-satellite:${POKO_SATELLITE_VERSION:?Set the satellite release tag}
+  klh-poko-satellite:
+    image: ghcr.io/klh-homes/klh-poko-satellite:${POKO_SATELLITE_VERSION:?Set the satellite release tag}
     restart: unless-stopped
     init: true
     devices:

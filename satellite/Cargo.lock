@@ -197,6 +197,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "klh-poko-satellite"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "hound",
+ "ort",
+ "portaudio",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "webrtc-vad",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -367,22 +383,6 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
-
-[[package]]
-name = "poko-satellite"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "futures-util",
- "hound",
- "ort",
- "portaudio",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
- "webrtc-vad",
-]
 
 [[package]]
 name = "portable-atomic"
