@@ -80,6 +80,15 @@ def test_configured_server_counts_usage_and_routes_next_wake(
             "gemini_project_usage"
             not in client.get("/api/status", headers={"Authorization": "Bearer room"}).json()
         )
+        assert client.get("/api/gemini-usage").status_code == 401
+        assert (
+            client.get("/api/gemini-usage", headers={"Authorization": "Bearer room"}).status_code
+            == 403
+        )
+        before = client.get("/api/gemini-usage", headers=auth)
+        assert before.headers["cache-control"] == "no-store"
+        assert set(before.json()["projects"]) == {"primary", "secondary"}
+        assert not projects.handshakes
         with client.websocket_connect("/ws/audio", headers=auth) as ws:
             assert not ws.receive_json()["awake"]
             assert ws.receive_json()["type"] == "task_ledger"
@@ -99,6 +108,11 @@ def test_configured_server_counts_usage_and_routes_next_wake(
                 pass
             saved = client.get("/api/status", headers=auth).json()["gemini_project_usage"]
             assert saved["primary"] == {"actual": 5000, "estimated": 0, "reserved": 0}
+            for _ in range(3):
+                stats = client.get("/api/gemini-usage", headers=auth).json()
+                assert stats["projects"] == saved
+                assert len(stats["month"]) == 7
+            assert projects.handshakes == [("primary", None)]
             ws.send_json({"type": "wake_detected"})
             assert ws.receive_json()["awake"]
             assert projects.handshakes[-1] == ("secondary", None)
@@ -110,6 +124,7 @@ def test_configured_server_counts_usage_and_routes_next_wake(
         TestClient(main.create_app(legacy)) as client,
         client.websocket_connect("/ws/audio", headers=auth) as ws,
     ):
+        assert client.get("/api/gemini-usage", headers=auth).json()["projects"] == {}
         ws.receive_json()
         ws.receive_json()
         ws.send_json({"type": "hello"})

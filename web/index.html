@@ -14,6 +14,8 @@
       <span class="pill" id="rolePill">disconnected</span>
     </div>
     <div class="top-actions">
+      <a class="btn" id="voiceLink" href="/" hidden>開啟語音 Console</a>
+      <a class="btn" id="usageLink" href="/?usage">Gemini 用量</a>
       <a class="btn" id="modeLink" href="/?calibration">選房校準</a>
       <button id="loginBtn" class="btn secondary">Login</button>
       <button data-voice id="wakeBtn" class="btn secondary" disabled>Wake</button>
@@ -118,6 +120,23 @@
         <button class="btn secondary" id="refreshElections">重新整理紀錄</button>
       </div>
       <div id="recentElections" class="task-list"></div>
+    </section>
+  </main>
+
+  <main id="usage" class="calibration" hidden>
+    <section class="panel">
+      <div class="section-heading">
+        <h1>Gemini 專案用量</h1>
+        <button id="refreshUsage" class="btn secondary" hidden>重新整理</button>
+      </div>
+      <p id="usageStatus" role="status">讀取中…</p>
+      <div id="usageDetails" hidden>
+        <table class="usage-table">
+          <thead><tr><th scope="col">專案</th><th scope="col">實際</th><th scope="col">估計</th><th scope="col">預留</th></tr></thead>
+          <tbody id="usageRows"></tbody>
+        </table>
+        <p class="muted">單位為 token。實際用量來自 Gemini 回傳的統計；缺少統計的已結束回合列入估計，等待統計的回合列入預留。</p>
+      </div>
     </section>
   </main>
 
