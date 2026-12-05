@@ -15,6 +15,8 @@ Phase 0–2 已交付。Poko 的 Live 指示讀取 `SOUL.md`；小蝸的 ACP 工
 
 3A 隨 `v0.1.0` 發布。伺服器映像為 linux/amd64，衛星映像支援 linux/amd64 與 linux/arm64。Homelab 已部署此版伺服器，小蝸預設使用 Codex Terra／medium，Live 只讀取一個 `GEMINI_API_KEY`。[3A PR #11](https://github.com/klh-homes/klh-poko/pull/11) · [v0.1.0 與衛星 Compose](https://github.com/klh-homes/klh-poko/releases/tag/v0.1.0) · [Homelab 部署 PR #264](https://github.com/klh-homes/klh-homelab/pull/264)
 
+`v0.1.0` 已通過 86 項伺服器離線測試。衛星的 Rust 測試以錄音驗證喚醒後指令完整、播放 ACK、兩種道別和再次喚醒。發行 CI 也在 amd64 與 arm64 原生 runner 上重播 Hey Jarvis 成功。另有 3 項選跑探針（agy 與 Codex 各自提供的模型／effort 選項，以及 Gemini 回傳首段語音的時間），這次離線測試未執行。下方 3A 清單記錄還需要真人與實體設備完成的驗收。[發行 CI](https://github.com/klh-homes/klh-poko/actions/runs/47471741316) · [探針執行方式](../README.md#testing-layers)
+
 ## 3A　單房實機驗收
 
 Rust 衛星已在裝置端執行 openWakeWord ONNX。待機握手已確認為 `awake=false`、`model_active=false`、`caller_role=guest`。偵測到 Hey Jarvis 後，衛星保留緊接在喚醒詞後的語音，等 Live 連上再送出。從相同版本的 Compose 啟動，以 `--devices` 選定同一台會議喇叭的麥克風與輸出。[衛星安裝、裝置選擇與音檔重播](../satellite/README.md)
@@ -23,6 +25,7 @@ Rust 衛星已在裝置端執行 openWakeWord ONNX。待機握手已確認為 `a
 - [ ] 在安靜、電扇運轉、電視有人聲時重試，再於 Poko 播放時插話。分別記下漏聽、誤喚醒、喇叭回音觸發插話，以及真人插話能否停止播放。
 - [ ] 從最後一句**播畢**起算，在約第 29 秒追問，確認接續原對話。另一輪只留環境噪音，確認約 30 秒後 Live 關閉、衛星本地播放道別音；截止前的麥克風活動只有最多 3 秒寬限。再說一次喚醒詞，確認可開始下一輪。
 - [ ] 核對休眠時有／無進行中任務對應的兩種本地道別音。待辦任務情境可用契約測試注入，衛星的 guest 權限維持原設定。將房間、版本、設定與實測結果附在驗收 PR。
+- [ ] 重啟測試用筆電，確認衛星自動連回、收音與播放仍使用選定的 USB 會議喇叭，一口氣喚醒加指令仍能得到回覆。
 
 ## 3B　把 Hey Jarvis 換成 Hey Poko
 
