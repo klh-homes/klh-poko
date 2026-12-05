@@ -46,7 +46,8 @@ JSON text frames carry control signals: `hello`, `wake_detected`, `barge_in`, `p
 ## Persona & ACP Isolation
 
 - `persona/` is mounted **read-only** in Docker.
-- At startup, Poko uses `SOUL.md` for its Live instructions and builds the ACP workspace from `AGENTS.md` and `.agents/skills/`.
+- **Poko (Live)** receives `persona/SOUL.md` and the caller role in its system instructions. When a request needs 小蝸, Poko calls `delegate_task` and waits for an accepted response with a task ID before confirming the handoff.
+- **小蝸 (ACP)** receives the task from Poko. At startup the service writes `persona/AGENTS.md` as the worker's `workspace/AGENTS.md` and copies `persona/skills/` to `workspace/.agents/skills/`. Both Codex and agy use that workspace. 小蝸 returns the execution result, and Poko tracks and speaks it in the originating conversation.
 - `agy` and `codex-acp` each receive their own **isolated writable `HOME` subdirectory** under the single persistent `POKO_STATE_DIR` volume (`/state/agy-home`, `/state/codex-home`, `/state/workspace`) so OAuth credentials survive container replacement without mutating `persona/` or splitting into multiple Docker volumes.
 - `AcpSession` discovers `configOptions` from `session/new`, sets `model` first, re-reads choices, then sets effort (`thought_level` / `reasoning_effort` / `effort`) and verifies the effective value.
 - Unattended `session/request_permission` calls from background ACP jobs use a bounded auto-deny policy so jobs never hang silently.
