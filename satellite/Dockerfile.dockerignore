@@ -1,0 +1,8 @@
+**
+!satellite/Cargo.toml
+!satellite/Cargo.lock
+!satellite/src/
+!satellite/src/**
+!satellite/prepare-assets.sh
+!tests/fixtures/satellite/
+!tests/fixtures/satellite/hey-jarvis-command.wav

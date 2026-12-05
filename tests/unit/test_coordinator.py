@@ -467,3 +467,43 @@ async def test_pre_playback_barge_in_keeps_result_pending_and_drops_old_acks(
     assert await coord.check_report_timeout()
     assert sink.delivered == ["t-1", "t-1"]
     assert report.report_start_sample == sink.output_sample_pos
+
+
+async def test_followup_deadline_uses_last_playout_ack_and_confirmed_speech() -> None:
+    clock = FakeClock()
+    coord = ConversationCoordinator(
+        conversation_id="room", caller_role="guest", sink=FakeSink(), clock=clock
+    )
+    await coord.wake()
+    await coord.set_model_active(True)
+    clock.advance(5)
+    await coord.set_model_active(False)
+    await coord.handle_playback_ack(stream_epoch=0, played_sample_pos=480, playback_active=True)
+    clock.advance(31)
+    assert not await coord.check_idle_timeout()
+    await coord.handle_playback_ack(stream_epoch=0, played_sample_pos=960, playback_active=False)
+    clock.advance(29)
+    await coord.set_mic_active(True)
+    clock.advance(2)
+    assert not await coord.check_idle_timeout()  # speech onset at second 29
+    coord.note_user_turn()  # Gemini confirms speech, then the user keeps quiet
+    await coord.set_mic_active(False)
+    clock.advance(30)
+    assert await coord.check_idle_timeout()
+
+
+async def test_background_noise_only_gets_one_bounded_grace() -> None:
+    clock = FakeClock()
+    coord = ConversationCoordinator(
+        conversation_id="room", caller_role="guest", sink=FakeSink(), clock=clock
+    )
+    await coord.wake()
+    for _ in range(29):
+        await coord.set_mic_active(True)
+        await coord.set_mic_active(False)
+        clock.advance(1)
+    await coord.set_mic_active(True)
+    clock.advance(2)
+    assert not await coord.check_idle_timeout()
+    clock.advance(2)
+    assert await coord.check_idle_timeout()  # a continuously loud fan

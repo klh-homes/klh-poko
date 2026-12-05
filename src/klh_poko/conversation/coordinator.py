@@ -52,7 +52,7 @@ class ConversationCoordinator:
         caller_role: CallerRole,
         sink: ConversationSink,
         ledger: TaskLedger | None = None,
-        idle_timeout_seconds: float = 90.0,
+        idle_timeout_seconds: float = 30.0,
         guest_can_delegate: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -76,6 +76,7 @@ class ConversationCoordinator:
         self._delivery_attempt: object | None = None
         self._user_turn_started: float | None = None
         self._report_transcript = ""
+        self._mic_onset_at: float | None = None
 
     @property
     def is_idle(self) -> bool:
@@ -124,6 +125,7 @@ class ConversationCoordinator:
         if self.awake:
             return []
         self.awake = True
+        self._mic_onset_at = None
         self.last_activity_at = self._clock()
         retained = self.ledger.retained_deliveries(self.conversation_id)
         for record in retained:
@@ -153,10 +155,15 @@ class ConversationCoordinator:
         await self.sink.emit_state(self.snapshot_state())
 
     async def check_idle_timeout(self) -> bool:
-        """Sleep if awake, fully idle, and elapsed silence exceeds ``idle_timeout_seconds``."""
-        if not self.awake or not self.is_idle:
+        """End an unanswered follow-up window after output has finished playing."""
+        if not self.awake or self.model_active or self.playback_active:
             return False
-        if (self._clock() - self.last_activity_at) >= self.idle_timeout_seconds:
+        deadline = self.last_activity_at + self.idle_timeout_seconds
+        # Give a possible utterance starting just before expiry time to reach Live ASR.
+        # Raw microphone energy never renews the clock, even if it stays loud.
+        if self._mic_onset_at is not None and deadline - 3 <= self._mic_onset_at <= deadline:
+            deadline += 3
+        if self._clock() >= deadline:
             await self.sleep()
             return True
         return False
@@ -164,13 +171,15 @@ class ConversationCoordinator:
     async def set_mic_active(self, active: bool) -> None:
         self.mic_active = active
         if active:
-            self.last_activity_at = self._clock()
-            self.note_user_turn()
+            self._mic_onset_at = self._clock()
+            self.note_user_turn(confirmed=False)
         await self.sink.emit_state(self.snapshot_state())
         if not active:
             await self.try_deliver_idle_reports()
 
-    def note_user_turn(self) -> None:
+    def note_user_turn(self, *, confirmed: bool = True) -> None:
+        if confirmed:
+            self.last_activity_at = self._clock()
         # RMS hangover or a final input transcript ends capture before Gemini answers.
         # Keep reports queued through the user's reply and its provider idle boundary.
         self._user_turn_started = self._clock()
@@ -221,9 +230,9 @@ class ConversationCoordinator:
         *,
         final_sample_pos: int | None = None,
     ) -> None:
-        self.model_active = active
-        if active:
+        if self.model_active != active:
             self.last_activity_at = self._clock()
+        self.model_active = active
         if not active and not self.mic_active:
             self._user_turn_started = None
         if not active and self._speaking_task_id is not None:
@@ -253,11 +262,13 @@ class ConversationCoordinator:
     ) -> None:
         if stream_epoch != self.stream_epoch:
             return
+        if played_sample_pos > self.played_sample_pos or (
+            self.playback_active and not playback_active
+        ):
+            self.last_activity_at = self._clock()
         self.played_sample_pos = max(self.played_sample_pos, played_sample_pos)
         self.playback_active = playback_active
-        if playback_active:
-            self.last_activity_at = self._clock()
-        else:
+        if not playback_active:
             self._maybe_settle_spoken_report()
 
         await self.sink.emit_state(self.snapshot_state())

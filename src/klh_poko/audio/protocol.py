@@ -157,7 +157,7 @@ def pcm16_rms(pcm: bytes) -> float:
 class HelloMessage(BaseModel):
     type: Literal["hello"] = "hello"
     satellite_id: str = "web-console"
-    mode: Literal["raw", "woke"] = "woke"
+    mode: Literal["raw", "woke", "standby"] = "woke"
 
 
 class WakeDetectedMessage(BaseModel):

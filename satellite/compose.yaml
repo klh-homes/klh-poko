@@ -1,0 +1,16 @@
+services:
+  klh-poko-satellite:
+    image: ghcr.io/klh-homes/klh-poko-satellite:${POKO_SATELLITE_VERSION:?Set the satellite release tag}
+    restart: unless-stopped
+    init: true
+    devices:
+      - /dev/snd:/dev/snd
+    group_add:
+      - "${AUDIO_GID:?Set the group ID of /dev/snd on this host}"
+    environment:
+      POKO_WS_URL: ${POKO_WS_URL:?Set the Poko wss URL including /ws/audio}
+      POKO_SATELLITE_TOKEN: ${POKO_SATELLITE_TOKEN:?Set the satellite token}
+      POKO_SATELLITE_ID: ${POKO_SATELLITE_ID:?Set the room or device ID}
+      POKO_INPUT_DEVICE: ${POKO_INPUT_DEVICE:-}
+      POKO_OUTPUT_DEVICE: ${POKO_OUTPUT_DEVICE:-}
+      POKO_WAKE_THRESHOLD: ${POKO_WAKE_THRESHOLD:-0.5}

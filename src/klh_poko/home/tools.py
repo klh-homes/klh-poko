@@ -33,6 +33,7 @@ def is_entity_allowed(
 def build_live_tool_declarations(
     *,
     allow_delegation: bool = True,
+    allow_sleep: bool = False,
     home_tools: list[ToolDeclaration] | None = None,
     include_legacy_home_control: bool = True,
 ) -> list[ToolDeclaration]:
@@ -84,6 +85,15 @@ def build_live_tool_declarations(
             )
         )
 
+    if allow_sleep:
+        tools.append(
+            ToolDeclaration(
+                name="sleep_conversation",
+                description="End this voice session when explicitly asked to rest or sleep "
+                "(Poko，休息). The device plays the farewell locally. Background jobs continue.",
+                parameters={"type": "object", "properties": {}},
+            )
+        )
     if allow_delegation:
         tools.extend(
             [
