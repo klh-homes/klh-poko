@@ -46,7 +46,15 @@ services:
 
 Use one short mono 16 kHz PCM16 WAV per intended wake in the positive set. In the negative set, include continuous TV, room noise, conversation and similar words. For a room-specific result, use a manifest for that room. Keep the final evaluation recordings separate from training and threshold tuning.
 
-For example, create `recordings/set.json` with paths relative to that file:
+On a Linux laptop with Python 3.9+ and ALSA's `arecord` (Debian/Ubuntu package `alsa-utils`), run this from the checkout. Choose **1 喚醒詞** for a single wake or **2 背景音** for a background recording, then press Enter when ready.
+
+```bash
+python3 satellite/record.py ~/poko-recordings
+```
+
+Each completed take is saved as a mono 16 kHz PCM16 WAV alongside `~/poko-recordings/set.json`. Wake clips default to 4 seconds; background clips default to 60. For a specific device or duration, use e.g. `python3 satellite/record.py ~/poko-recordings --label negative --seconds 120 --device default`. Run `arecord -L` for device names. Keep the dataset local. Mount this directory at `/eval` in the evaluation command below, for example with `-v "$HOME/poko-recordings:/eval:ro"`. Run the offline evaluator as your own UID to read the private recordings.
+
+You can also prepare a manifest manually. For example, create `recordings/set.json` with paths relative to that file:
 
 ```json
 {
@@ -59,13 +67,15 @@ From the repository root, build the satellite once and compare several threshold
 
 ```bash
 docker build -f satellite/Dockerfile -t poko-satellite:local .
-docker run --rm --network none -v "$PWD/recordings:/eval:ro" poko-satellite:local \
+docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD/recordings:/eval:ro" poko-satellite:local \
   --evaluate /eval/set.json --thresholds 0.3,0.5,0.7
 ```
 
 This command uses Hey Jarvis. For your own model, add `-v "$PWD/models:/models:ro" -e POKO_WAKE_MODEL=/models/hey_poko.onnx` before the image name. With no `--thresholds` argument, evaluation uses `POKO_WAKE_THRESHOLD` (default `0.5`).
 
 Each row of the JSON report shows the threshold, positive clips detected (`hits`) or missed (`misses`), background activations (`false_wakes`) and their rate per hour. The detector starts fresh for each clip. A positive clip counts at most once. On continuous background, scores above or equal to the threshold count as one activation until over one second has elapsed since the last such score. The rate uses the exact background duration; a positive-only run reports `null` for that rate. More representative background hours give a more reliable estimate.
+
+Each threshold row includes `missed_clips` (positive filenames) and `background_triggers`. Each background entry identifies the file and its `offsets_ms`, measured from the start of that file to the end of the first audio frame that triggered each wake episode. For example, `{"clip":"tv.wav","offsets_ms":[192000]}` means a trigger at 03:12. Replay just before that point to hear what the model heard. Filenames match the manifest.
 
 ## Model and release
 

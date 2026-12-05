@@ -73,6 +73,20 @@ fn evaluate_mounted_classifier_and_labelled_recordings_offline() {
     assert_eq!(report["results"][0]["hits"], 2);
     assert_eq!(report["results"][0]["misses"], 0);
     assert_eq!(report["results"][0]["false_wakes"], 2);
+    let triggers = &report["results"][0]["background_triggers"];
+    assert_eq!(triggers.as_array().unwrap().len(), 1);
+    assert_eq!(triggers[0]["clip"], "background.wav");
+    let offsets = triggers[0]["offsets_ms"].as_array().unwrap();
+    assert_eq!(offsets.len(), 2);
+    assert_eq!(offsets[0], 1840);
+    let second_expected = (pcm.len() + 32_000) as u64 / 16 + 1840;
+    assert!(offsets[1].as_u64().unwrap().abs_diff(second_expected) <= 160);
+    assert_eq!(report["results"][0]["missed_clips"], json!([]));
+    assert_eq!(
+        report["results"][1]["missed_clips"],
+        json!(["wake.wav", "wake.wav"])
+    );
+    assert_eq!(report["results"][1]["background_triggers"], json!([]));
     let secs = samples as f64 / 16000.0;
     assert!((report["background_seconds"].as_f64().unwrap() - secs).abs() < 1e-8);
     assert!(

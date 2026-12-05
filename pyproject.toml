@@ -50,6 +50,9 @@ markers = [
 line-length = 100
 target-version = "py314"
 
+[tool.ruff.per-file-target-version]
+"satellite/record.py" = "py39"
+
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "ASYNC", "RUF"]
 ignore = ["RUF001", "RUF002", "RUF003"]

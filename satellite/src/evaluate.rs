@@ -18,12 +18,20 @@ struct Manifest {
 }
 
 #[derive(Serialize)]
+struct BackgroundTriggers {
+    clip: PathBuf,
+    offsets_ms: Vec<u64>,
+}
+
+#[derive(Serialize)]
 struct ResultRow {
     threshold: f32,
     hits: usize,
     misses: usize,
     false_wakes: u64,
     false_wakes_per_hour: Option<f64>,
+    missed_clips: Vec<PathBuf>,
+    background_triggers: Vec<BackgroundTriggers>,
 }
 
 #[derive(Serialize)]
@@ -42,7 +50,7 @@ const SAMPLE_RATE: f64 = 16_000.0;
 
 #[derive(Default)]
 struct Episodes {
-    count: u64,
+    starts: Vec<u64>,
     last_above: Option<u64>,
 }
 
@@ -53,7 +61,7 @@ impl Episodes {
                 .last_above
                 .is_none_or(|last| frame - last > REARM_FRAMES)
             {
-                self.count += 1;
+                self.starts.push(frame);
             }
             self.last_above = Some(frame);
         }
@@ -95,41 +103,57 @@ pub fn run(detector: &mut WakeDetector, model: &Path, manifest: &Path, list: &st
         "manifest has no recordings"
     );
 
-    let mut hits = vec![0usize; thresholds.len()];
-    let mut false_wakes = vec![0u64; thresholds.len()];
+    let mut results: Vec<_> = thresholds
+        .iter()
+        .map(|&threshold| ResultRow {
+            threshold,
+            hits: 0,
+            misses: 0,
+            false_wakes: 0,
+            false_wakes_per_hour: None,
+            missed_clips: Vec::new(),
+            background_triggers: Vec::new(),
+        })
+        .collect();
     let mut negative_samples = 0u64;
     for (positive, paths) in [(true, &clips.positive), (false, &clips.negative)] {
-        for path in paths {
-            let path = manifest_dir.join(path);
+        for clip in paths {
+            let path = manifest_dir.join(clip);
             let (samples, episodes) = evaluate_clip(detector, &path, &thresholds)
                 .with_context(|| format!("evaluating {}", path.display()))?;
-            if positive {
-                for (hit, events) in hits.iter_mut().zip(episodes) {
-                    *hit += usize::from(events.count > 0);
-                }
-            } else {
+            if !positive {
                 negative_samples += u64::from(samples);
-                for (count, events) in false_wakes.iter_mut().zip(episodes) {
-                    *count += events.count;
+            }
+            for (row, events) in results.iter_mut().zip(episodes) {
+                if positive {
+                    if events.starts.is_empty() {
+                        row.misses += 1;
+                        row.missed_clips.push(clip.clone());
+                    } else {
+                        row.hits += 1;
+                    }
+                } else if !events.starts.is_empty() {
+                    row.false_wakes += events.starts.len() as u64;
+                    let offsets_ms = events
+                        .starts
+                        .into_iter()
+                        .map(|frame| ((frame + 1) * 320).min(u64::from(samples)) / 16)
+                        .collect();
+                    row.background_triggers.push(BackgroundTriggers {
+                        clip: clip.clone(),
+                        offsets_ms,
+                    });
                 }
             }
         }
     }
 
     let background_seconds = negative_samples as f64 / SAMPLE_RATE;
-    let results = thresholds
-        .into_iter()
-        .zip(hits)
-        .zip(false_wakes)
-        .map(|((threshold, hits), false_wakes)| ResultRow {
-            threshold,
-            hits,
-            misses: clips.positive.len() - hits,
-            false_wakes,
-            false_wakes_per_hour: (negative_samples > 0)
-                .then(|| false_wakes as f64 * 3600.0 / background_seconds),
-        })
-        .collect();
+    if negative_samples > 0 {
+        for row in &mut results {
+            row.false_wakes_per_hour = Some(row.false_wakes as f64 * 3600.0 / background_seconds);
+        }
+    }
     let report = Report {
         model,
         positive_clips: clips.positive.len(),
@@ -154,6 +178,7 @@ mod tests {
             sensitive.observe(frame, score, 0.5);
             strict.observe(frame, score, 0.75);
         }
-        assert_eq!((sensitive.count, strict.count), (2, 2));
+        assert_eq!(sensitive.starts, [4, 108]);
+        assert_eq!(strict.starts, [8, 108]);
     }
 }
