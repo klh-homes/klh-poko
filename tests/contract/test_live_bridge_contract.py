@@ -13,12 +13,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import sys
 from collections.abc import AsyncIterator
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 
 from klh_poko.acp.manager import AcpBrainManager, AcpLauncher, SpawnSpec
 from klh_poko.audio.protocol import (
@@ -28,8 +31,9 @@ from klh_poko.audio.protocol import (
     AudioFrame,
     RuntimeOverrideMessage,
     decode_audio_frame,
+    encode_audio_frame,
 )
-from klh_poko.config import McpServerEntry, PersonaConfig, load_persona
+from klh_poko.config import McpServerEntry, PersonaConfig, ServerSettings, load_persona
 from klh_poko.conversation.bridge import ConversationBridge
 from klh_poko.conversation.ledger import CallerRole, TaskLedger
 from klh_poko.live.base import (
@@ -46,6 +50,7 @@ from klh_poko.live.base import (
     ToolDeclaration,
     TranscriptDeltaEvent,
 )
+from klh_poko.main import create_app
 
 FAKE_AGENT_SCRIPT = Path(__file__).resolve().parents[1] / "fixtures" / "fake_acp_agent.py"
 REPO_PERSONA = Path(__file__).resolve().parents[2] / "persona"
@@ -1426,3 +1431,111 @@ async def test_assist_failure_preserves_attempt_and_handoff_guidance(
             assert "instruction" not in result
     finally:
         await bridge.close()
+
+
+@pytest.mark.parametrize("same_utterance", [True, False])
+def test_room_wake_routing_and_tool_delivery(tmp_path: Path, same_utterance: bool) -> None:
+    home = _FakeHomeExecutor()
+    brain = AcpBrainManager(
+        launchers={"agy": _FakeAcpLauncher()}, workspace_dir=tmp_path, mcp_servers={}
+    )
+    lives: list[ScriptedFakeLiveAdapter] = []
+
+    def live_factory() -> ScriptedFakeLiveAdapter:
+        adapter = ScriptedFakeLiveAdapter(len(lives))
+        lives.append(adapter)
+        return adapter
+
+    app = create_app(
+        ServerSettings(
+            poko_satellite_token="rooms",
+            poko_state_dir=tmp_path / "state",
+            poko_persona_dir=REPO_PERSONA,
+            poko_wake_window_ms=120,
+        ),
+        live_factory=live_factory,
+        brain_manager=brain,
+        home_executor=home,
+    )
+
+    def signature(seed: int) -> list[list[int]]:
+        rng = random.Random(seed)
+        return [[rng.randrange(20, 100) for _ in range(4)] for _ in range(32)]
+
+    with TestClient(app) as client, ExitStack() as stack:
+        portal = client.portal
+        assert portal is not None
+        rooms = []
+        for name in ("kitchen", "office"):
+            room = stack.enter_context(
+                client.websocket_connect("/ws/audio", headers={"Authorization": "Bearer rooms"})
+            )
+            assert not room.receive_json()["awake"]
+            assert room.receive_json()["type"] == "task_ledger"
+            room.send_json({"type": "hello", "mode": "standby", "satellite_id": name})
+            assert not room.receive_json()["awake"]
+            rooms.append(room)
+
+        first = signature(1)
+        second = signature(2)
+        if same_utterance:
+            # Second device detected 40 ms later with a different mic gain.
+            second = [[level + 8 for level in row] for row in first[2:]] + second[:2]
+        for room, score, bands in zip(rooms, (0.63, 0.92), (first, second), strict=True):
+            room.send_json({"type": "wake_detected", "confidence": score, "signature": bands})
+
+        if same_utterance:
+            assert rooms[0].receive_json() == {"type": "wake_suppressed"}
+            assert rooms[1].receive_json()["awake"]
+            assert len(lives) == 1
+            adapter = lives[0]
+            portal.call(
+                adapter.push,
+                ToolCallEvent(call_id="light", name="home_control", args={"target": "light.room"}),
+            )
+            portal.call(_wait_for, lambda: len(adapter.tool_responses) > 0)
+            assert len(home.calls) == 1
+            portal.call(adapter.push, AudioDeltaEvent(pcm24k=bytes(OUTPUT_FRAME_BYTES)))
+            # State precedes the first reply frame. The losing room can wake independently.
+            assert rooms[1].receive_json()["model_active"]
+            assert decode_audio_frame(rooms[1].receive_bytes()).pcm == bytes(OUTPUT_FRAME_BYTES)
+            rooms[0].send_json({"type": "wake_detected", "confidence": 0.8, "signature": first})
+            assert rooms[0].receive_json()["awake"]
+            return
+
+        # Two unrelated simultaneous detections keep independent task and audio streams.
+        for index, room in enumerate(rooms):
+            assert room.receive_json()["awake"]
+            room.send_bytes(
+                encode_audio_frame(
+                    AudioFrame(
+                        FRAME_KIND_CLIENT_PCM16K,
+                        0,
+                        0,
+                        0,
+                        bytes([index + 1, 0]) * (INPUT_FRAME_BYTES // 2),
+                    )
+                )
+            )
+        portal.call(_wait_for, lambda: len(lives) == 2 and all(live.audio_in for live in lives))
+        by_room = sorted(lives, key=lambda live: live.audio_in[0][0])
+        for index, adapter in enumerate(by_room):
+            portal.call(
+                adapter.push,
+                ToolCallEvent(
+                    call_id="local-call", name="delegate_task", args={"task": f"room-item-{index}"}
+                ),
+            )
+        for index, adapter in enumerate(by_room):
+            portal.call(
+                _wait_for,
+                lambda a=adapter: any(
+                    r["result"].get("status") == "completed" for r in a.tool_responses
+                ),
+            )
+            report = next(
+                r["result"]["result"]
+                for r in adapter.tool_responses
+                if r["result"].get("status") == "completed"
+            )
+            assert f"room-item-{index}" in report and f"room-item-{1 - index}" not in report

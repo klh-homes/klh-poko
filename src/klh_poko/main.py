@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import secrets
 import uuid
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from fastapi import (
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
+from starlette.types import Message
 
 from klh_poko import __version__
 from klh_poko.acp.agy import AgyAcpLauncher
@@ -42,6 +44,7 @@ from klh_poko.audio.protocol import (
 from klh_poko.config import LoadedPersona, ServerSettings, build_workspace_view, load_persona
 from klh_poko.conversation.bridge import ConversationBridge
 from klh_poko.conversation.ledger import CallerRole, TaskLedger
+from klh_poko.conversation.rooms import RoomArbiter
 from klh_poko.home.ha_assist_mcp import (
     HomeAssistantAssistMcpClient,
     HomeAssistMcpExecutor,
@@ -217,6 +220,7 @@ def create_app(
     app = FastAPI(title="klh-poko", version=__version__, lifespan=lifespan)
     owner_sessions: set[str] = set()
     ledger = TaskLedger()
+    room_arbiter = RoomArbiter(cfg.poko_wake_window_ms)
 
     app.state.settings = cfg
     app.state.persona = loaded_persona
@@ -343,9 +347,27 @@ def create_app(
         )
         await bridge.start()
 
+        decision: asyncio.Future[bool] | None = None
+        incoming: asyncio.Task[Message] | None = None
         try:
             while True:
-                msg = await ws.receive()
+                if decision is not None:
+                    # Keep reading so a disconnect or sleep can withdraw the candidate.
+                    if incoming is None:
+                        incoming = asyncio.create_task(ws.receive())
+                    done, _ = await asyncio.wait(
+                        (incoming, decision), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if incoming not in done:
+                        selected = decision.result()
+                        decision = None
+                        if selected:
+                            await bridge.wake()
+                        else:
+                            await ws.send_json({"type": "wake_suppressed"})
+                        continue
+                msg = await incoming if incoming is not None else await ws.receive()
+                incoming = None
                 if msg["type"] == "websocket.disconnect":
                     break
                 if msg.get("bytes") is not None:
@@ -372,10 +394,17 @@ def create_app(
 
                     if msg_type == "hello":
                         hello = HelloMessage.model_validate(payload)
+                        room_arbiter.withdraw(conv_id)
+                        decision = None
+                        if hello.mode == "standby":
+                            room_arbiter.register(conv_id, hello.satellite_id)
                         await bridge.hello(hello)
                     elif msg_type == "wake_detected":
-                        WakeDetectedMessage.model_validate(payload)
-                        await bridge.wake()
+                        wake = WakeDetectedMessage.model_validate(payload)
+                        if decision is None and not bridge.coordinator.awake:
+                            decision = room_arbiter.offer(conv_id, wake)
+                            if decision is None:
+                                await bridge.wake()
                     elif msg_type == "barge_in":
                         bi = BargeInMessage.model_validate(payload)
                         await bridge.handle_barge_in(played_sample_pos=bi.played_sample_pos)
@@ -391,6 +420,10 @@ def create_app(
                         await bridge.handle_cancel_task(ct.task_id)
                     elif msg_type == "sleep":
                         SleepRequestMessage.model_validate(payload)
+                        if decision is not None:
+                            room_arbiter.cancel_offer(conv_id)
+                            decision = None
+                            await ws.send_json({"type": "wake_suppressed"})
                         await bridge.sleep()
                     elif msg_type == "runtime_override":
                         ov = RuntimeOverrideMessage.model_validate(payload)
@@ -406,6 +439,11 @@ def create_app(
         except WebSocketDisconnect:
             pass
         finally:
+            room_arbiter.withdraw(conv_id)
+            if incoming is not None:
+                incoming.cancel()
+                with suppress(asyncio.CancelledError, WebSocketDisconnect):
+                    await incoming
             await bridge.close()
 
     if web_dir is not None:

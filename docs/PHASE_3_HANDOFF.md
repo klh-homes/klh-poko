@@ -36,11 +36,11 @@ Rust 衛星已在裝置端執行 openWakeWord ONNX。待機握手已確認為 `a
 
 ## 3C　多房喚醒與結果歸屬
 
-目前每條 `/ws/audio` 都建立自己的 `conversation_id`，收到 `wake_detected` 就直接呼叫該連線的 `bridge.wake()`。兩台衛星聽見同一句時，今天兩台都可能打開 Live。[WebSocket 入口](../src/klh_poko/main.py) · [喚醒訊息](../src/klh_poko/audio/protocol.py) · [衛星連線狀態](../satellite/src/session.rs)
+每條 WebSocket 保有自己的對話與任務。新版衛星在喚醒時可附 32 個 20 ms 影格、各 4 個頻帶的音量摘要。伺服器只把短時間內、不同房間且摘要相符的事件視為同次喚醒，由 confidence 最高的房間接話。其他候選收到 `wake_suppressed` 後清掉暫存並回待機。摘要只在記憶體中用於此次比較。[伺服器選房](../src/klh_poko/conversation/rooms.py) · [衛星摘要](../satellite/src/signature.rs)
 
-- [ ] 在建立 Live 前協調候選房間。以穩定的 `satellite_id`、短時間窗與 confidence 作為起點，用「同一句跨房漏音」和「兩人同時下不同指令」的樣本驗證能否區分。必要時比較喚醒後短片段的聲學相似度。選定房間送出暫存指令，被判為重複的房間清除該次暫存並回待機。
-- [ ] 同一句被兩房收到時，用可計數的假 HA 工具驗證只開一個 Live、只執行一次、只有一房出聲。兩房各自說不同指令時，驗證兩個 Live 可同時回答，任一房休眠都不會關掉另一房。
-- [ ] 用兩條有委派權限的測試連線派不同的小蝸任務，交錯完成、休眠、喚醒；每筆結果只在原對話播報。用 guest 衛星驗證預設可交辦小蝸及允許的 HA 操作，再用明確設定 `permissions.guest_can_delegate: false` 的測試環境驗證拒絕交辦。房間選擇不授予 owner 身分。[Live 契約測試](../tests/contract/test_live_bridge_contract.py)
+- [x] 用模擬衛星驗證相同錄音的時間偏移與麥克風增益差：一個 Live、一次 HA 呼叫、只有選中的房間播音。不同摘要同時喚醒時，各自收到自己的小蝸結果。
+- [x] Rust 重播驗證落選後重新待機、再次喚醒及指令開頭緩衝。沒有摘要的舊衛星與 Console 可照常獨立喚醒。
+- [ ] 用家中實際收音驗收跨房漏音、兩人同時喊喚醒詞後下不同指令，以及電視聲。記錄誤合併與漏合併；時間窗和聲學門檻仍待校準。兩台裝置使用不同的 `POKO_SATELLITE_ID` 並連至同一個 Poko 程序。伺服器 `POKO_WAKE_WINDOW_MS` 預設 180，設為 0 可停用選房。
 
 ## 3D　依 token 用量分配兩個 Gemini 專案
 

@@ -138,6 +138,7 @@ class ServerSettings(BaseSettings):
     poko_satellite_token: str = ""
     poko_insecure_dev_mode: bool = False
     poko_allowed_origins: list[str] = Field(default_factory=list)
+    poko_wake_window_ms: int = Field(default=180, ge=0, le=1000)
 
     gemini_api_key: str = ""
     openai_api_key: str = ""
