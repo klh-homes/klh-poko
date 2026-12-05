@@ -12,6 +12,13 @@ use tokio::sync::{mpsc, watch};
 
 use crate::protocol::{MicFrame, SpeakerFrame};
 
+#[derive(Debug)]
+pub struct CapturedFrame {
+    pub pcm: MicFrame,
+    // The driver reported missing samples, or delivery skipped a frame.
+    pub interrupted: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Ack {
     pub epoch: u32,
@@ -130,7 +137,7 @@ fn params(pa: &pa::PortAudio, input: bool, var: &str) -> Result<pa::StreamParame
 }
 
 impl Speakerphone {
-    pub fn open(mic: mpsc::Sender<MicFrame>, acks: watch::Sender<Ack>) -> Result<Self> {
+    pub fn open(mic: mpsc::Sender<CapturedFrame>, acks: watch::Sender<Ack>) -> Result<Self> {
         let pa = pa::PortAudio::new()?;
         let state = Arc::new(Mutex::new(Playback::default()));
         let renderer = state.clone();
@@ -148,12 +155,23 @@ impl Speakerphone {
                 pa::Continue
             },
         )?;
+        let mut skipped = false;
         let mut input = pa.open_non_blocking_stream(
             pa::InputStreamSettings::new(params(&pa, true, "POKO_INPUT_DEVICE")?, 16000., 320),
-            move |pa::InputStreamCallbackArgs { buffer, .. }| {
-                if let Ok(frame) = <[i16; 320]>::try_from(buffer) {
-                    let _ = mic.try_send(MicFrame(frame));
-                }
+            move |pa::InputStreamCallbackArgs { buffer, flags, .. }| {
+                use pa::stream_callback_flags::CallbackFlags;
+                skipped = match <[i16; 320]>::try_from(buffer) {
+                    Ok(samples) => mic
+                        .try_send(CapturedFrame {
+                            pcm: MicFrame(samples),
+                            interrupted: skipped
+                                || flags.intersects(
+                                    CallbackFlags::INPUT_OVERFLOW | CallbackFlags::INPUT_UNDERFLOW,
+                                ),
+                        })
+                        .is_err(),
+                    Err(_) => true,
+                };
                 pa::Continue
             },
         )?;

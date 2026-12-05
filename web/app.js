@@ -1,3 +1,6 @@
+import { openCalibration } from "./calibration.js";
+
+const calibrationMode = new URLSearchParams(location.search).has("calibration");
 const HEADER_SIZE = 17;
 const FRAME_KIND_CLIENT_PCM16K = 1;
 const FRAME_KIND_SERVER_PCM24K = 2;
@@ -411,7 +414,10 @@ els.brainEffort.onchange = () =>
   sendJson({ type: "runtime_override", brain_effort: els.brainEffort.value });
 els.simRole.onchange = () =>
   sendJson({ type: "runtime_override", simulated_role: els.simRole.value });
-els.loginBtn.onclick = () => els.loginDialog.showModal();
+els.loginBtn.onclick = () => {
+  document.getElementById("loginError").textContent = "";
+  els.loginDialog.showModal();
+};
 els.cancelLoginBtn.onclick = () => els.loginDialog.close();
 
 els.loginForm.onsubmit = async (ev) => {
@@ -422,12 +428,23 @@ els.loginForm.onsubmit = async (ev) => {
     body: JSON.stringify({ token: els.tokenInput.value }),
   });
   if (resp.ok) {
+    els.tokenInput.value = "";
     els.loginDialog.close();
+    if (calibrationMode) return openCalibration();
     logLine("system", "Authenticated as owner");
     connectWs();
   } else {
-    logLine("system", `Login failed (${resp.status})`);
+    document.getElementById("loginError").textContent = `Login failed (${resp.status})`;
   }
 };
 
-connectWs();
+if (calibrationMode) {
+  for (const el of document.querySelectorAll("[data-voice]")) el.hidden = true;
+  document.getElementById("calibration").hidden = false;
+  const link = document.getElementById("modeLink");
+  link.href = "/";
+  link.textContent = "開啟語音 Console";
+  openCalibration();
+} else {
+  connectWs();
+}

@@ -14,13 +14,14 @@
       <span class="pill" id="rolePill">disconnected</span>
     </div>
     <div class="top-actions">
+      <a class="btn" id="modeLink" href="/?calibration">選房校準</a>
       <button id="loginBtn" class="btn secondary">Login</button>
-      <button id="wakeBtn" class="btn secondary" disabled>Wake</button>
-      <button id="sleepBtn" class="btn secondary" disabled>Sleep</button>
+      <button data-voice id="wakeBtn" class="btn secondary" disabled>Wake</button>
+      <button data-voice id="sleepBtn" class="btn secondary" disabled>Sleep</button>
     </div>
   </header>
 
-  <main class="layout">
+  <main class="layout" data-voice>
     <section class="panel transcript-panel">
       <h2>Poko Live 對話與事件</h2>
       <div id="transcriptLog" class="log"></div>
@@ -78,7 +79,7 @@
     </aside>
   </main>
 
-  <footer class="controls">
+  <footer class="controls" data-voice>
     <div class="btn-row">
       <button id="toggleMicBtn" class="btn primary">Start Mic</button>
       <button id="interruptBtn" class="btn warn" disabled>Interrupt / Flush</button>
@@ -91,11 +92,41 @@
     </div>
   </footer>
 
+  <main id="calibration" class="calibration" hidden>
+    <section class="panel">
+      <h1>多房間喚醒校準</h1>
+      <p class="muted">調整伺服器如何判斷兩個房間是否聽到同一聲喚醒。儲存後從下一場選房生效。</p>
+      <p id="calibrationStatus" role="status">讀取中…</p>
+      <form id="calibrationForm" hidden>
+        <fieldset id="calibrationFields">
+          <label class="field">選房等待時間（ms，0 停用）<input name="window_ms" type="number" min="0" max="1000" required></label>
+          <label class="field">摘要最大時差（ms，每格 20）<input name="max_lag_ms" type="number" min="0" max="320" step="20" required></label>
+          <label class="field">最低正規化相關係數<input name="min_correlation" type="number" min="0.5" max="1" step="any" required></label>
+          <label class="field">符合門檻的頻帶數（共 4 個）<input name="required_bands" type="number" min="1" max="4" required></label>
+          <label class="field">各頻帶最低標準差（dB）<input name="min_variation_db" type="number" min="0.1" max="32" step="any" required></label>
+          <div class="btn-row">
+            <button class="btn primary" type="submit">儲存設定</button>
+            <button class="btn secondary" type="button" id="resetCalibration">還原部署預設值</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="muted">衛星本機的喚醒詞靈敏度由各裝置的 <code>POKO_WAKE_THRESHOLD</code> 設定。</p>
+    </section>
+    <section id="electionPanel" class="panel" hidden>
+      <div class="section-heading">
+        <h2>最近選房</h2>
+        <button class="btn secondary" id="refreshElections">重新整理紀錄</button>
+      </div>
+      <div id="recentElections" class="task-list"></div>
+    </section>
+  </main>
+
   <dialog id="loginDialog">
     <form id="loginForm" method="dialog">
       <h3>Owner Login</h3>
       <p class="muted">Kirin 與 Lesley 共用主人權限。輸入 <code>POKO_OWNER_TOKEN</code> 登入。</p>
       <input id="tokenInput" type="password" placeholder="Owner token" autocomplete="current-password" />
+      <span id="loginError" role="status"></span>
       <div class="btn-row">
         <button type="submit" class="btn primary">Sign in</button>
         <button type="button" id="cancelLoginBtn" class="btn secondary">Cancel</button>
