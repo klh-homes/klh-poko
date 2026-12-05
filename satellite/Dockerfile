@@ -17,6 +17,7 @@ COPY --from=assets /opt/poko /opt/poko
 ENV ORT_DYLIB_PATH=/opt/poko/lib/libonnxruntime.so
 COPY satellite/Cargo.toml satellite/Cargo.lock ./
 COPY satellite/src ./src
+COPY satellite/tests ./tests
 COPY tests/fixtures/satellite /src/tests/fixtures/satellite
 RUN cargo fmt --check && cargo test --locked --release && cargo build --locked --release
 

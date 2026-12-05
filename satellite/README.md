@@ -1,6 +1,6 @@
 # klh-poko-satellite
 
-The Rust satellite runs the three openWakeWord ONNX models on the microphone device. A room keeps its authenticated control WebSocket connected to Poko while listening locally for **Hey Jarvis**. A detection starts Live. The client buffers the end of the wake phrase and subsequent speech during connection setup so that a command can follow the name immediately.
+The Rust satellite runs the three openWakeWord ONNX models on the microphone device. A room keeps its authenticated control WebSocket connected to Poko while listening locally for the wake word (default **Hey Jarvis**). A detection starts Live. The client buffers the end of the wake phrase and subsequent speech during connection setup so that a command can follow the name immediately.
 
 ## Running on a Linux PC or Raspberry Pi 5
 
@@ -14,6 +14,7 @@ Download the satellite's `compose.yaml` from the [matching server release](https
 | `POKO_SATELLITE_ID` | A stable device name, for example `living-room` |
 | `POKO_SATELLITE_TOKEN` | The server's satellite bearer token. The server grants the guest role, which can delegate tasks to 小蝸 by default. |
 | `POKO_SATELLITE_VERSION` | The exact release tag, for example `v0.1.0` |
+| `POKO_WAKE_MODEL` | Optional ONNX wake classifier, relative to the satellite asset directory or an absolute mounted path. Defaults to `hey_jarvis_v0.1.onnx`. |
 | `AUDIO_GID` | Numeric group owning the audio device, e.g. from `stat -c %g /dev/snd/controlC0` |
 
 Before starting the service, run `docker compose run --rm klh-poko-satellite --devices`. Set `POKO_INPUT_DEVICE` and `POKO_OUTPUT_DEVICE` to the printed numeric IDs or exact device names when the defaults are unsuitable. Then run `docker compose up -d`. Verify capture and playback on the same speakerphone and again after reboot. For the couch-distance, echo and timeout checks, follow the [3A room acceptance checklist](../docs/PHASE_3_HANDOFF.md).
@@ -27,6 +28,44 @@ Say “Hey Jarvis” followed by the command. If several room satellites hear th
 During a reply, the client detects speech for local playback interruption and sends a barge-in event. The server tracks actual played sample positions and the end of playback. By default it allows 30 seconds for a follow-up. Microphone energy alone has a bounded three-second grace at the deadline. A user transcription or further playback renews the interval. TV dialogue can sound like user speech, so test placement and echo cancellation in the intended room.
 
 On timeout or an explicit request to rest, the server closes Live and sends a local farewell notice to the satellite. A running 小蝸 task selects the alternate farewell. The same LAN connection can wake again and receive any retained results.
+
+## Select a wake model
+
+The custom classifier must accept the bundled openWakeWord embeddings as float32 input of shape `[1, 16, 96]` and return one float32 probability. The bundled mel and embedding models are shared. To use a custom classifier on a running satellite, put the following in `compose.override.yaml` alongside the satellite Compose file, place your readable ONNX file in `./models/`, and run `docker compose up -d`. The same setting applies to live listening, replay and batch evaluation.
+
+```yaml
+services:
+  klh-poko-satellite:
+    volumes:
+      - ./models:/models:ro
+    environment:
+      POKO_WAKE_MODEL: /models/hey_poko.onnx
+```
+
+## Offline wake evaluation
+
+Use one short mono 16 kHz PCM16 WAV per intended wake in the positive set. In the negative set, include continuous TV, room noise, conversation and similar words. For a room-specific result, use a manifest for that room. Keep the final evaluation recordings separate from training and threshold tuning.
+
+For example, create `recordings/set.json` with paths relative to that file:
+
+```json
+{
+  "positive": ["near-01.wav", "far-01.wav"],
+  "negative": ["tv.wav", "conversation.wav"]
+}
+```
+
+From the repository root, build the satellite once and compare several thresholds. Input files and JSON results remain local. No microphone, server or credentials are required.
+
+```bash
+docker build -f satellite/Dockerfile -t poko-satellite:local .
+docker run --rm --network none -v "$PWD/recordings:/eval:ro" poko-satellite:local \
+  --evaluate /eval/set.json --thresholds 0.3,0.5,0.7
+```
+
+This command uses Hey Jarvis. For your own model, add `-v "$PWD/models:/models:ro" -e POKO_WAKE_MODEL=/models/hey_poko.onnx` before the image name. With no `--thresholds` argument, evaluation uses `POKO_WAKE_THRESHOLD` (default `0.5`).
+
+Each row of the JSON report shows the threshold, positive clips detected (`hits`) or missed (`misses`), background activations (`false_wakes`) and their rate per hour. The detector starts fresh for each clip. A positive clip counts at most once. On continuous background, scores above or equal to the threshold count as one activation until over one second has elapsed since the last such score. The rate uses the exact background duration; a positive-only run reports `null` for that rate. More representative background hours give a more reliable estimate.
 
 ## Model and release
 

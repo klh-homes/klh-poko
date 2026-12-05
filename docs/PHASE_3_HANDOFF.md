@@ -31,8 +31,8 @@ Rust 衛星已在裝置端執行 openWakeWord ONNX。待機握手已確認為 `a
 
 1. 先與 Kirin、Lesley 確認平常會用的發音。準備正例（不同聲線、語速的 Hey Poko）與負例（日常單說「Poko」、近音詞、電視與環境噪音）。保留一組獨立驗收錄音。
 2. 依 openWakeWord 的流程合成訓練語音、混入噪音與房間殘響、訓練關鍵詞分類器，匯出與既有特徵模型相容的 ONNX。記錄資料來源、模型版本、授權與重建步驟。[openWakeWord 自訂模型訓練](https://github.com/dscripka/openWakeWord#training-new-models)
-3. 更新模型選取、映像打包與重播測試。目前 Rust 與下載腳本指定 Hey Jarvis。加入可分享的「Hey Poko＋指令」音檔，驗證兩種 CPU 架構的映像都能喚醒並保留第一句。[推論](../satellite/src/wake.rs) · [模型打包](../satellite/prepare-assets.sh) · [映像重播 CI](../.github/workflows/images.yaml)
-4. 沿用 3A 的裝置與條件，分開記錄每人的近／遠距漏喚醒次數及每小時誤喚醒次數。數值門檻待兩位使用者依實測確認；將選定的 threshold、分母與測試時長留在驗收紀錄。
+3. 衛星預設使用 Hey Jarvis，支援以 `POKO_WAKE_MODEL` 掛載相容的自訂 ONNX 分類器。待 Hey Poko 訓練完成，加入可分享的「Hey Poko＋指令」音檔，驗證兩種 CPU 架構的映像都能喚醒並保留第一句。[推論](../satellite/src/wake.rs) · [模型打包](../satellite/prepare-assets.sh) · [映像重播 CI](../.github/workflows/images.yaml)
+4. 沿用 3A 的裝置與條件，分開記錄每人的近／遠距漏喚醒次數及每小時誤喚醒次數。使用離線批次評測比較相同錄音在不同門檻的漏聽、誤醒與背景時長，選定候選門檻後再用保留的驗收錄音複驗。數值門檻待兩位使用者依實測確認。[模型選擇與批次評測](../satellite/README.md#offline-wake-evaluation)
 
 ## 3C　多房喚醒與結果歸屬
 
