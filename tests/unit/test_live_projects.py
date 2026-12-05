@@ -59,6 +59,19 @@ def test_parallel_wakes_across_workers_choose_and_reserve_atomically(
     assert sum(v.reserved for v in ledger.snapshot().values()) == 500
 
 
+def test_usage_page_can_read_while_another_worker_is_accounting(tmp_path: Path) -> None:
+    path = tmp_path / "usage.db"
+    with closing(ProjectLedger(path, ["east", "west"])) as ledger:
+        lease = ledger.reserve()
+        committed = ledger.snapshot()
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("DELETE FROM reservations WHERE id = ?", (lease.id,))
+            assert ledger.snapshot() == committed
+            writer.rollback()
+        assert ledger.snapshot() == committed
+
+
 def test_long_and_short_turns_and_ties_choose_using_tokens(ledger: ProjectLedger) -> None:
     long = ledger.reserve()
     assert long.alias == "east"

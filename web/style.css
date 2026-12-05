@@ -181,3 +181,11 @@ dialog form { display: flex; flex-direction: column; gap: 10px; }
 .section-heading { justify-content: space-between; }
 .calibration summary { cursor: pointer; }
 .calibration .task-card { overflow-wrap: anywhere; }
+
+.usage-table { width: 100%; border-collapse: collapse; margin-bottom: 12px; font-variant-numeric: tabular-nums; }
+.usage-table :is(th, td) { padding: 8px 4px; border-bottom: 1px solid var(--border); text-align: right; }
+.usage-table :first-child:is(th, td) { text-align: left; }
+@media (max-width: 600px) {
+  .topbar { flex-wrap: wrap; gap: 8px; }
+  .usage-table { font-size: 13px; }
+}

@@ -48,6 +48,10 @@ uv run klh-poko
 
 Open `http://localhost:8765/healthz` and check `live_configured` and `console_mounted`. Then open `http://localhost:8765/`, select **Login** with your owner token (skip login in loopback dev mode), select **Start Mic**, allow microphone access and ask a short question. Use HTTPS when opening the Console from another device. An authenticated Console connection wakes Live immediately. **Sleep** closes Live while keeping the conversation open for the next wake. **Stop Mic** releases the browser audio device.
 
+### Gemini project usage
+
+Open `/?usage` directly and log in as owner to see UTC monthly tokens for both projects. Opening the page or choosing **重新整理** reads the local ledger once. This view works with the microphone off and creates no Live session. With a single configured key the page reports that dual-project accounting is disabled.
+
 ### Room wake calibration
 
 Open `/?calibration` directly or select **選房校準** in the Console. Sign in with the owner token, including in loopback dev mode. This view uses HTTP only and leaves the microphone idle. Compare repeated same-utterance and simultaneous independent wakes from two standby rooms, then refresh **最近選房** to inspect room confidence, the winning room, matching bands, correlation and signed alignment lag.

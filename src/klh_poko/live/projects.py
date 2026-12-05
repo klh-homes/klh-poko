@@ -142,9 +142,9 @@ class ProjectLedger:
             raise
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    def _transaction(self, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
         with self._mutex:
-            self._db.execute("BEGIN IMMEDIATE")
+            self._db.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
             try:
                 yield self._db
                 self._db.commit()
@@ -175,7 +175,7 @@ class ProjectLedger:
 
     def snapshot(self, month: str | None = None) -> dict[str, ProjectUsage]:
         """Settled and active actual tokens, settled estimates, and outstanding estimates."""
-        with self._transaction() as db:
+        with self._transaction(read_only=True) as db:
             period = month or self._time().strftime("%Y-%m")
             return {alias: self._usage(db, period, alias)[0] for alias in self._aliases}
 
