@@ -19,6 +19,8 @@ Poko speaks the concrete result when idle, including partial outcomes and failur
   - Dynamically discovers ACP `configOptions` after `session/new` (sets `model`, re-reads choices, sets `thought_level` / `reasoning_effort`, verifies effective value).
 - **Persona & Workspace (`persona/`)**:
   - Read-only mounted `persona.yaml`, `SOUL.md`, `AGENTS.md`, `mcp.json`, and `skills/`.
+  - Edit **`persona/SOUL.md` for Poko**. It guides the Live conversation, tool selection, and when Poko calls `delegate_task`.
+  - Edit **`persona/AGENTS.md` for 小蝸**. It guides how the ACP worker uses skills and MCP tools to complete an assigned task and return its result to Poko.
   - Single persistent state volume (`POKO_STATE_DIR`, `/state` in Docker) housing isolated writable CLI homes (`agy-home/`, `codex-home/`) and the materialized `workspace/` view.
 - **Audio & Web Console**:
   - Unified `/ws/audio` LAN WebSocket carrying 20ms PCM frames (`16kHz` in / `24kHz` out) with `stream_epoch`, `seq`, `sample_pos`, and playback ACK.
