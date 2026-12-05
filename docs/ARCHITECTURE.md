@@ -2,9 +2,9 @@
 
 ## Design Goals
 
-1. **Full-duplex, low-latency voice UX**: ~0.4s first-audio response via a Live speech-to-speech model (`gemini-4-live`, swappable to `gpt-live-1.1`), with instant local barge-in flush (<50ms client playout cutoff).
+1. **Full-duplex, low-latency voice UX**: ~0.4s first-audio response via a Live speech-to-speech model (`gemini-4-live`), with instant local barge-in flush (<50ms client playout cutoff).
 2. **Non-blocking dual-brain delegation**: Continue talking while complex tasks execute asynchronously in an ACP slow brain (`agy acp` / `codex-acp`) with full MCP and skills access, reporting back when idle (`WHEN_IDLE`).
-3. **Hardware-decoupled transport**: A single LAN WebSocket (`/ws/audio`) serves the embedded browser Web Debug Console (Phase 1–3) and future public-area Pi / Mini PC hardware satellites (Phase 4) with identical framing.
+3. **Hardware-decoupled transport**: A single LAN WebSocket (`/ws/audio`) serves the embedded Web Debug Console and the Rust room satellite with identical audio framing.
 4. **Provider swappability without leaky abstractions**: Strict boundaries between `conversation`, `audio`, `live`, `acp`, and `home`.
 
 ## Independent Lifetimes & Task Ledger
@@ -58,12 +58,12 @@ JSON text frames carry control signals: `hello`, `wake_detected`, `barge_in`, `p
 
 Every audio connection carries `caller_role` (`owner` | `guest`):
 - Authenticated Web Console (`POKO_OWNER_TOKEN` → HttpOnly Cookie) runs as `owner`.
-- Future shared-room satellites can default to `guest` (allowlisted HA fast tools only) and upgrade to `owner` via local `sherpa-onnx` speaker verification in Phase 4.
+- Shared-room satellites authenticate with a guest token and use the guest HA allowlist. Optional local speaker verification for owner access is a Phase 4 proposal.
 
 ## Rollout Phases
 
 - **Phase 0**: Repo skeleton, core contracts, CI (L1/L2), and opt-in L4 runtime probe.
 - **Phase 1**: End-to-end Gemini 4 Live + `agy acp` loop with Web Console (second spoken command during running ACP job + Live reconnect survival + idle report delivery), curated allowlisted HA REST tools, and L3 synthetic audio replay. (Wake-time Sonos ducking is intentionally kept out of Poko Core; if needed in Phase 4, HA automations can react to Poko wake/sleep state events.)
 - **Phase 2**: Full `codex-acp` support, dynamic model/effort switching, three cancellation paths, sequential wake delivery of sleep-retained results, full `mcp.json` & `skills/` wiring.
-- **Phase 3**: Single-room local wake (3A, using the included Hey Jarvis model), custom `openWakeWord` (`Hey Poko`) + multi-satellite confidence arbitration + `OpenAILiveAdapter` (`gpt-live-1.1`).
-- **Phase 4**: Ultra-thin Pi / Mini PC hardware satellite client + optional `sherpa-onnx` speaker verification.
+- **Phase 3** covers single-room wake and sleep (3A, software released), the custom Hey Poko wake word (3B), multiroom wake arbitration (3C), and token-based routing across two Gemini projects with session continuity (3D). The [Phase 3 handoff](PHASE_3_HANDOFF.md) tracks the remaining work and acceptance criteria. An OpenAI Live adapter is deferred.
+- **Phase 4** covers permanent Raspberry Pi 5 and conference speakerphone installation, extended room testing, and optional speaker verification.

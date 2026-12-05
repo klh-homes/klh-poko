@@ -8,11 +8,13 @@ Poko answers general questions directly, uses Google Search for current public f
 
 Poko speaks the concrete result when idle, including partial outcomes and failures. Waking the same conversation resumes any unheard results, one at a time. Household memories are available across new conversations through Hindsight.
 
+For the current release, remaining room tests, and the implementation and acceptance criteria for 3A–3D, see the [Phase 3 handoff (繁體中文)](docs/PHASE_3_HANDOFF.md).
+
 ## Architecture at a Glance
 
 - **Fast Brain (Live Voice Adapter)**:
   - Primary: **Gemini 4 Live** (`gemini-4-live`, default `MINIMAL` thinking for ~0.39s TTFA + native `WHEN_IDLE`, with `context_window_compression` & `session_resumption`).
-  - Secondary (Phase 3): **OpenAI Live** (`gpt-live-1.1` via `/v1/live/sessions`, configurable).
+  - An **OpenAI Live** adapter is deferred. Phase 3D uses Gemini Live across two Google Cloud projects.
 - **小蝸 (one ACP session per concurrent job)**:
   - Primary: unmodified **`agy acp`** (Antigravity CLI running `gemini-4-hydrogen` / selectable model & effort).
   - Secondary: **`codex-acp`** (Terra with medium effort by default).
