@@ -48,6 +48,21 @@ uv run klh-poko
 
 Open `http://localhost:8765/healthz` and check `live_configured` and `console_mounted`. Then open `http://localhost:8765/`, select **Login** with your owner token (skip login in loopback dev mode), select **Start Mic**, allow microphone access and ask a short question. Use HTTPS when opening the Console from another device. An authenticated Console connection wakes Live immediately. **Sleep** closes Live while keeping the conversation open for the next wake. **Stop Mic** releases the browser audio device.
 
+### Room wake calibration
+
+Open `/?calibration` directly or select **選房校準** in the Console. Sign in with the owner token, including in loopback dev mode. This view uses HTTP only and leaves the microphone idle. Compare repeated same-utterance and simultaneous independent wakes from two standby rooms, then refresh **最近選房** to inspect room confidence, the winning room, matching bands, correlation and signed alignment lag.
+
+| Server setting | Deployment default | Allowed range |
+| --- | --- | --- |
+| Election window | `POKO_WAKE_WINDOW_MS` (180 ms) | 0–1000 ms, 0 disables arbitration |
+| Maximum signature lag | 160 ms | 0–320 ms in 20 ms steps |
+| Minimum normalized correlation | 0.94 | 0.5–1 |
+| Required matching bands | 3 of 4 | 1–4 |
+| Minimum standard deviation per band at both microphones | 3 dB | 0.1–32 dB |
+
+The server atomically saves overrides in `POKO_STATE_DIR/room-arbitration.json`. Each election keeps its starting settings. **還原部署預設值** clears the overrides. The last 32 completed elections are held in memory, with up to 16 candidates and 16 pair comparisons shown per election. For each pair, the score is the correlation of the weakest band needed to qualify at the best alignment. A positive lag compares the first room with later frames in the second room. Direct wakes (single room, legacy client or disabled window) skip elections. Each satellite tunes its own wake-word sensitivity through `POKO_WAKE_THRESHOLD`.
+
+
 ## Release images
 
 A published GitHub Release with a `v` tag builds and tests the following images on native runners. Both images receive the same version tag after all three builds pass.

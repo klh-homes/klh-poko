@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -32,6 +33,7 @@ def _make_client(
     settings = ServerSettings(
         poko_host=host,
         poko_persona_dir=repo_persona,
+        poko_state_dir=tmp_path,
         poko_workspace_runtime_dir=tmp_path / "ws",
         poko_owner_token=owner_token,
         poko_satellite_token=satellite_token,
@@ -280,3 +282,96 @@ def test_ws_audio_rejects_malformed_control_messages_with_protocol_error(
         with pytest.raises(WebSocketDisconnect) as exc_info:
             ws.receive_json()
         assert exc_info.value.code == WS_CLOSE_PROTOCOL_ERROR
+
+
+def test_calibration_requires_an_authenticated_owner_and_same_origin(tmp_path: Path) -> None:
+    api = "/api/room-arbitration"
+    for dev in (False, True):
+        client = _make_client(tmp_path, host="127.0.0.1", insecure_dev_mode=dev)
+        for method in ("GET", "PUT", "DELETE"):
+            assert client.request(method, api).status_code == 401
+            guest = client.request(method, api, headers={"Authorization": "Bearer sat-secret"})
+            assert guest.status_code == 403
+        client.cookies.set("poko_session", "unissued")
+        assert client.get(api).status_code == 401
+        client.cookies.clear()
+        assert client.post("/api/login", json={"token": "owner-secret"}).is_success
+        result = client.get(api)
+        assert result.is_success and result.headers["cache-control"] == "no-store"
+        for method in ("PUT", "DELETE"):
+            for headers in ({}, {"Origin": "https://other.invalid"}, {"Origin": "null"}):
+                denied = client.request(
+                    method, api, json=result.json()["settings"], headers=headers
+                )
+                assert denied.status_code == 403
+        same_origin = {"Origin": "http://testserver"}
+        assert client.put(api, json=result.json()["settings"], headers=same_origin).is_success
+        assert client.delete(api, headers=same_origin).is_success
+
+
+def test_calibration_validation_persistence_and_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = "/api/room-arbitration"
+    owner = {"Authorization": "Bearer owner-secret"}
+    monkeypatch.setenv("POKO_WAKE_WINDOW_MS", "210")
+    client = _make_client(tmp_path)
+    defaults = {
+        "window_ms": 210,
+        "max_lag_ms": 160,
+        "min_correlation": 0.94,
+        "required_bands": 3,
+        "min_variation_db": 3,
+    }
+    assert client.get(api, headers=owner).json() == {
+        "settings": defaults,
+        "defaults": defaults,
+        "recent": [],
+    }
+    changed = defaults | {"required_bands": 4}
+    assert client.put(api, json=changed, headers=owner).json()["settings"] == changed
+    path = tmp_path / "room-arbitration.json"
+    assert path.read_text() == '{"required_bands":4}'
+    for delta in (
+        {"window_ms": -1},
+        {"window_ms": 1001},
+        {"window_ms": True},
+        {"max_lag_ms": 21},
+        {"max_lag_ms": 340},
+        {"min_correlation": 0.49},
+        {"min_correlation": 1.01},
+        {"required_bands": 0},
+        {"required_bands": 5},
+        {"min_variation_db": 0},
+        {"min_variation_db": 33},
+        {"unknown": 2},
+    ):
+        assert client.put(api, headers=owner, json=defaults | delta).status_code == 422
+    assert client.put(api, headers=owner, json={"window_ms": 0}).status_code == 422
+    for bad in ("NaN", "Infinity", "-Infinity", "1e999", "null", "false"):
+        payload = json.dumps(defaults).replace("0.94", bad)
+        assert client.put(api, headers=owner, content=payload).status_code == 422
+    assert client.get(api, headers=owner).json()["settings"] == changed
+
+    with monkeypatch.context() as failure:
+
+        def fail_replace(*args: object) -> None:
+            raise OSError("disk full")
+
+        failure.setattr(Path, "replace", fail_replace)
+        assert client.put(api, json=changed | {"window_ms": 0}, headers=owner).status_code == 503
+    assert [f.name for f in tmp_path.iterdir() if f.is_file()] == [path.name]
+    assert client.get(api, headers=owner).json()["settings"] == changed
+
+    monkeypatch.setenv("POKO_WAKE_WINDOW_MS", "250")
+    restarted = _make_client(tmp_path)
+    assert restarted.get(api, headers=owner).json()["settings"] == changed | {"window_ms": 250}
+    disabled = changed | {"window_ms": 0}
+    assert restarted.put(api, headers=owner, json=disabled).json()["settings"] == disabled
+    assert _make_client(tmp_path).get(api, headers=owner).json()["settings"] == disabled
+    assert restarted.delete(api, headers=owner).json()["settings"] == defaults | {"window_ms": 250}
+    assert not path.exists()
+    path.write_text("invalid")
+    assert _make_client(tmp_path).get(api, headers=owner).json()["settings"] == defaults | {
+        "window_ms": 250
+    }

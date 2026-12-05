@@ -161,3 +161,23 @@ dialog {
   width: min(360px, 92vw);
 }
 dialog form { display: flex; flex-direction: column; gap: 10px; }
+
+[hidden] { display: none !important; }
+.top-actions, .section-heading { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.top-actions a { text-decoration: none; }
+.calibration { width: min(100%, 820px); margin: 0 auto; padding: 18px; display: grid; gap: 14px; }
+.calibration h1, .calibration [role="status"] { margin: 0; }
+.calibration h1 { font-size: 20px; }
+.calibration fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 14px;
+  margin: 6px 0;
+  padding: 0;
+  border: 0;
+}
+.calibration .btn-row { grid-column: 1 / -1; flex-wrap: wrap; }
+.calibration .field { font-size: 13px; }
+.section-heading { justify-content: space-between; }
+.calibration summary { cursor: pointer; }
+.calibration .task-card { overflow-wrap: anywhere; }

@@ -1448,6 +1448,7 @@ def test_room_wake_routing_and_tool_delivery(tmp_path: Path, same_utterance: boo
 
     app = create_app(
         ServerSettings(
+            poko_owner_token="owner",
             poko_satellite_token="rooms",
             poko_state_dir=tmp_path / "state",
             poko_persona_dir=REPO_PERSONA,
@@ -1465,6 +1466,10 @@ def test_room_wake_routing_and_tool_delivery(tmp_path: Path, same_utterance: boo
     with TestClient(app) as client, ExitStack() as stack:
         portal = client.portal
         assert portal is not None
+        api = "/api/room-arbitration"
+        owner = {"Authorization": "Bearer owner"}
+        tuned = client.get(api, headers=owner).json()["settings"] | {"max_lag_ms": 40}
+        assert client.put(api, headers=owner, json=tuned).is_success
         rooms = []
         for name in ("kitchen", "office"):
             room = stack.enter_context(
@@ -1487,6 +1492,15 @@ def test_room_wake_routing_and_tool_delivery(tmp_path: Path, same_utterance: boo
         if same_utterance:
             assert rooms[0].receive_json() == {"type": "wake_suppressed"}
             assert rooms[1].receive_json()["awake"]
+            (record,) = client.get(api, headers=owner).json()["recent"]
+            assert record["settings"] == tuned
+            assert record["winner"] == "office" and record["decision"] == "highest_confidence"
+            assert record["candidates"] == [
+                {"room": "kitchen", "confidence": 0.63},
+                {"room": "office", "confidence": 0.92},
+            ]
+            (pair,) = record["comparisons"]
+            assert pair["matched"] and pair["lag_ms"] == -40
             assert len(lives) == 1
             adapter = lives[0]
             portal.call(
