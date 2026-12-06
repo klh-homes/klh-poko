@@ -125,7 +125,8 @@ def build_live_tool_declarations(
                         "Delegate to 小蝸 (ACP) for household memory, explicit 小蝸/慢腦 requests "
                         "or a caller's HA goal beyond Assist or left incomplete. Include the goal, "
                         "attempted tool arguments and results. Verify uncertain effects before "
-                        "acting. Respect refusals and caller permissions. Confirm on accepted. "
+                        "acting. Respect refusals and caller permissions. Do not re-delegate a "
+                        "goal that is already running. Confirm on accepted. "
                         "For progress or results call check_task_status."
                     ),
                     parameters={
@@ -151,6 +152,17 @@ def build_live_tool_declarations(
                         "required": ["task"],
                     },
                     non_blocking=True,
+                ),
+                ToolDeclaration(
+                    name="dismiss_pending_reports",
+                    description=(
+                        "Stop speaking the current background task report and skip all queued or "
+                        "retained unreported results in this conversation. Call immediately when "
+                        "the caller asks to stop reporting or skip pending results. Running "
+                        "background jobs continue unless explicitly cancelled with cancel_task."
+                    ),
+                    parameters={"type": "object", "properties": {}},
+                    non_blocking=False,
                 ),
                 ToolDeclaration(
                     name="cancel_task",

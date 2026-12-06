@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import Literal, Protocol
 
 from klh_poko.audio.protocol import FlushCommand, StateEvent
-from klh_poko.conversation.ledger import CallerRole, TaskLedger, TaskRecord, report_intros_for
+from klh_poko.conversation.ledger import CallerRole, TaskLedger, TaskRecord
 
 
 class ConversationSink(Protocol):
@@ -30,12 +30,18 @@ class ConversationSink(Protocol):
 
 
 REPORT_RESPONSE_TIMEOUT_SECONDS = 15.0
-_SPOKEN_DIGITS = str.maketrans(
-    dict(
-        zip("0123456789", "zero one two three four five six seven eight nine".split(), strict=True)
-    )
-)
 _TRANSCRIPT_CHARACTERS = str.maketrans("蜗务报零〇一二兩三四五六七八九", "蝸務報001223456789")
+_HANDOFF_ACK_PREFIXES = (
+    "已交給",
+    "已經交給",
+    "交給小蝸",
+    "交給小娃",
+    "好的已交給",
+    "好的已經交給",
+    "好已交給",
+    "handedoff",
+    "delegated",
+)
 
 
 def spoken_words(text: str) -> str:
@@ -216,9 +222,6 @@ class ConversationCoordinator:
             self._report_transcript = (self._report_transcript + spoken_words(text))[:1024]
 
     def _is_report_turn(self, record: TaskRecord, *, require_result: bool = False) -> bool:
-        # PCM carries no call ID. Confirm the task-specific spoken introduction from
-        # the output transcription, which can precede or follow its PCM chunks.
-        # Live may say "t dash 1" even when prompted with just the number.
         if record.inline_answer:
             expected = spoken_words(record.result_text or record.error_text or "")
             if not expected or not self._report_transcript:
@@ -226,16 +229,11 @@ class ConversationCoordinator:
             if require_result:
                 return self._report_transcript == expected[:1024]
             return expected.startswith(self._report_transcript)
-        for intro in (
-            *record.report_intros,
-            *report_intros_for(record.task_id),
-            *report_intros_for(record.task_id.replace("-", " dash ")),
-        ):
-            words = spoken_words(intro)
-            for prefix in (words, words.translate(_SPOKEN_DIGITS)):
-                if self._report_transcript.startswith(prefix):
-                    return not require_result or len(self._report_transcript) > len(prefix)
-        return False
+        # Background reports are delivered only when idle and without requiring a
+        # spoken task-ID prefix. Reject only obvious handoff-acceptance echoes.
+        if self._report_transcript.startswith(_HANDOFF_ACK_PREFIXES):
+            return False
+        return True
 
     def _interrupt_report(self) -> None:
         if self._speaking_task_id is None:
@@ -392,6 +390,31 @@ class ConversationCoordinator:
         await self.sink.send_flush(FlushCommand(stream_epoch=self.stream_epoch, reason=reason))
         await self.sink.emit_state(self.snapshot_state())
         return self.stream_epoch
+
+    async def dismiss_pending_reports(self) -> list[str]:
+        """Suppress the active speaking report and all queued/retained unreported results."""
+        now = self._clock()
+        dismissed: list[str] = []
+        was_speaking = self._speaking_task_id is not None
+        self._speaking_task_id = None
+        self._report_transcript = ""
+        for record in self.ledger.list_for_conversation(self.conversation_id):
+            if record.exec_status in ("completed", "failed") and record.delivery_status in (
+                "speaking",
+                "pending",
+                "retained_in_console",
+            ):
+                record.delivery_status = "suppressed"
+                record.updated_at = now
+                dismissed.append(record.task_id)
+        if was_speaking or self.playback_active:
+            self.stream_epoch += 1
+            self.playback_active = False
+            await self.sink.send_flush(
+                FlushCommand(stream_epoch=self.stream_epoch, reason="dismiss_reports")
+            )
+        await self.sink.emit_state(self.snapshot_state())
+        return dismissed
 
     async def cancel_task(self, task_id: str) -> TaskRecord | None:
         """Path 2: Explicit user cancellation sends ACP session/cancel to the owning job."""

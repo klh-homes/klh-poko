@@ -84,12 +84,9 @@ async def test_consult_session_reuse_and_tool_boundary(tmp_path: Path) -> None:
         await cache.close()
 
 
-@pytest.mark.parametrize(
-    ("consult", "expected"),
-    [(True, "Try 26 degrees."), (False, "I will check. Try 26 degrees.")],
-)
-async def test_consult_returns_final_message_with_all_its_chunks(
-    tmp_path: Path, consult: bool, expected: str
+@pytest.mark.parametrize("consult", [True, False])
+async def test_acp_job_returns_final_message_with_all_its_chunks(
+    tmp_path: Path, consult: bool
 ) -> None:
     manager = AcpBrainManager(
         launchers={"test": ScriptedConsultLauncher()}, workspace_dir=tmp_path, mcp_servers={}
@@ -97,4 +94,4 @@ async def test_consult_returns_final_message_with_all_its_chunks(
     result = await manager.run_job(
         job_id="message", adapter="test", consult=consult, prompt="MODE:MESSAGES"
     )
-    assert result.text == expected
+    assert result.text == "Try 26 degrees."

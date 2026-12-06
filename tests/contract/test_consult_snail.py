@@ -338,7 +338,7 @@ async def test_waiting_room_retains_result_without_cross_room_replay_or_redispat
         assert answer in bedroom.live.text_contexts[0]
         assert bedroom.live.tool_responses == []
         assert answer not in str(kitchen.transport.texts + kitchen.live.text_contexts)
-        await bedroom.play(original, f"{original.report_intros[0]}，{answer}")
+        await bedroom.play(original, answer)
         await bedroom.bridge.sleep()
         await bedroom.bridge.wake()
         assert bedroom.live.text_contexts == []
@@ -425,7 +425,7 @@ async def test_slow_consult_releases_live_call_and_reports_same_job_after_next_r
         room.live.push(ModelIdleEvent())
         await _wait_for(lambda: len(room.live.text_contexts) == 1)
         assert answer in room.live.text_contexts[0] and not record.inline_answer
-        await room.play(record, f"{record.report_intros[0]}，{answer}")
+        await room.play(record, answer)
         assert len(room.live.tool_responses) == 3
         snail.manager.run_job.assert_awaited_once()
         assert snail.manager.run_job.await_args.kwargs["consult"] is True

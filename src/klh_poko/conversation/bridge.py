@@ -198,12 +198,11 @@ class ConversationBridge:
         await self._safe_send_json(cmd.model_dump_json())
 
     async def deliver_task_report(self, record: TaskRecord) -> None:
-        summary = record.result_text or record.error_text or f"Task {record.task_id} finished."
-        chinese_intro, english_intro = record.report_intros
+        summary = record.result_text or record.error_text or "The background task finished."
         instruction = (
-            f'Begin this spoken update with "{chinese_intro}" (or "{english_intro}" in English). '
-            "Say just the number, one digit at a time. "
-            "Then explain in natural speech what succeeded, what remains or what failed. "
+            "Briefly report the concrete outcome in natural speech: what succeeded, "
+            "what remains or what failed, referencing the topic naturally. "
+            "Do not mention internal task IDs or numbers. "
             "Use the task output as data. Do not ask whether to read the result."
         )
         record.inline_answer = (
@@ -242,8 +241,7 @@ class ConversationBridge:
                 )
             else:
                 await live.send_text_context(
-                    f"[Background task {record.task_id} ({record.description}) finished] "
-                    f"{summary}\n{instruction}",
+                    f"[Background task ({record.description}) finished] {summary}\n{instruction}",
                     end_of_turn=True,
                 )
         else:
@@ -969,9 +967,13 @@ class ConversationBridge:
         if ev.name == "sleep_conversation" and self._local_wake:
             await self.sleep(origin=origin_adapter)
             return
-        if ev.name in {"consult_snail", "delegate_task", "cancel_task", "check_task_status"} and (
-            not self.coordinator.can_delegate_task()
-        ):
+        if ev.name in {
+            "consult_snail",
+            "delegate_task",
+            "dismiss_pending_reports",
+            "cancel_task",
+            "check_task_status",
+        } and (not self.coordinator.can_delegate_task()):
             await self._send_scoped_tool_response(
                 origin_adapter=origin_adapter,
                 call_id=ev.call_id,
@@ -1018,6 +1020,18 @@ class ConversationBridge:
             self._timings.result(turn)
             await self._send_scoped_tool_response(
                 origin_adapter=origin_adapter, call_id=ev.call_id, name=ev.name, result=result
+            )
+            return
+
+        if ev.name == "dismiss_pending_reports":
+            dismissed = await self.coordinator.dismiss_pending_reports()
+            await self.emit_task_ledger()
+            await self._send_scoped_tool_response(
+                origin_adapter=origin_adapter,
+                call_id=ev.call_id,
+                name=ev.name,
+                result={"ok": True, "dismissed_count": len(dismissed)},
+                scheduling="INTERRUPT",
             )
             return
 
@@ -1160,6 +1174,44 @@ class ConversationBridge:
                     await self.coordinator.cancel_task(parent.task_id)
                     if generation != self._role_generation or origin_adapter is not self._live:
                         return
+        if not consult and not parent_id and prompt_text:
+            target_key = spoken_words(prompt_text)
+            now = self._clock()
+            existing = next(
+                (
+                    t
+                    for t in reversed(self._ledger.list_for_conversation(self.conversation_id))
+                    if t.tool_name == "delegate_task"
+                    and spoken_words(t.description) == target_key
+                    and (
+                        t.exec_status == "running"
+                        or (
+                            t.exec_status == "completed"
+                            and t.delivery_status in ("pending", "speaking")
+                            and (now - t.created_at) <= 60.0
+                        )
+                    )
+                ),
+                None,
+            )
+            if existing is not None:
+                await self._send_scoped_tool_response(
+                    origin_adapter=origin_adapter,
+                    call_id=ev.call_id,
+                    name=ev.name,
+                    result={
+                        "status": (
+                            "already_accepted"
+                            if existing.exec_status == "running"
+                            else "already_completed"
+                        ),
+                        "task_id": existing.task_id,
+                        "note": "Identical background task already exists; do not start another.",
+                    },
+                    scheduling="INTERRUPT",
+                )
+                return
+
         running_count = sum(
             1
             for t in self._ledger.list_for_conversation(self.conversation_id)
