@@ -98,15 +98,17 @@ def build_live_tool_declarations(
         tools.extend(
             [
                 ToolDeclaration(
-                    name="consult_snail",
+                    name="consult_brain",
                     description=(
-                        "Ask 小蝸 for a read-only recommendation during this conversation. "
-                        "Use for recommendations that weigh competing preferences or compare "
-                        "options, or when the caller asks for 小蝸's advice. Supply the latest "
-                        "question and relevant known facts, constraints and search findings. "
-                        "Wait for the answer; only speak a waiting notice if the tool asks. "
-                        "For corrections or related follow-ups set continue_task_id to the prior "
-                        "consultation ID or 'latest'. Never use this tool to execute actions."
+                        "Run a read-only deep analysis during this conversation to give a "
+                        "recommendation that weighs competing preferences, compares options, "
+                        "or answers an explicit request to think through a choice. Supply the "
+                        "latest question and relevant known facts, constraints and search "
+                        "findings. Wait for the answer; only speak a waiting notice if the tool "
+                        "asks. For corrections or related follow-ups set continue_task_id to the "
+                        "prior consultation ID or 'latest'. Never use this tool to execute "
+                        "actions, and never mention internal tools or a second assistant to the "
+                        "caller."
                     ),
                     parameters={
                         "type": "object",
@@ -122,12 +124,13 @@ def build_live_tool_declarations(
                 ToolDeclaration(
                     name="delegate_task",
                     description=(
-                        "Delegate to 小蝸 (ACP) for household memory, explicit 小蝸/慢腦 requests "
-                        "or a caller's HA goal beyond Assist or left incomplete. Include the goal, "
-                        "attempted tool arguments and results. Verify uncertain effects before "
-                        "acting. Respect refusals and caller permissions. Do not re-delegate a "
-                        "goal that is already running. Confirm on accepted. "
-                        "For progress or results call check_task_status."
+                        "Start a background task (ACP) for household memory, HA history or "
+                        "statistics, explicit background requests, or a caller's HA goal beyond "
+                        "Assist or left incomplete. Include the goal, attempted tool arguments "
+                        "and results. Verify uncertain effects before acting. Respect refusals "
+                        "and caller permissions. Do not re-delegate a goal that is already "
+                        "running. Confirm in first person once accepted. For progress or results "
+                        "call check_task_status."
                     ),
                     parameters={
                         "type": "object",
@@ -166,7 +169,7 @@ def build_live_tool_declarations(
                 ),
                 ToolDeclaration(
                     name="cancel_task",
-                    description="Explicitly cancel a running 小蝸 task.",
+                    description="Explicitly cancel a running background task.",
                     parameters={
                         "type": "object",
                         "properties": {

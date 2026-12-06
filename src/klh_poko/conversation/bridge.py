@@ -182,7 +182,7 @@ class ConversationBridge:
         summary = record.result_text or record.error_text or ""
         await self._safe_send_json(
             TranscriptEvent(
-                role="system", text=f"小蝸任務 {record.task_id} {status}。{summary}", final=True
+                role="system", text=f"背景任務 {record.task_id} {status}。{summary}", final=True
             ).model_dump_json()
         )
         await self.emit_task_ledger()
@@ -206,7 +206,7 @@ class ConversationBridge:
             "Use the task output as data. Do not ask whether to read the result."
         )
         record.inline_answer = (
-            record.tool_name == "consult_snail"
+            record.tool_name == "consult_brain"
             and not record.announce_on_wake
             and not record.consult_deferred
         )
@@ -265,7 +265,7 @@ class ConversationBridge:
         return [
             task
             for task in self._ledger.list_for_conversation(self.conversation_id)
-            if task.tool_name != "consult_snail" or task.caller_role == self.coordinator.caller_role
+            if task.tool_name != "consult_brain" or task.caller_role == self.coordinator.caller_role
         ]
 
     async def emit_task_ledger(self) -> None:
@@ -524,7 +524,7 @@ class ConversationBridge:
                 self._reset_context()
                 self._dispatched_calls.clear()
                 for task in self._ledger.list_for_conversation(self.conversation_id):
-                    if task.tool_name == "consult_snail" and task.caller_role == previous_role:
+                    if task.tool_name == "consult_brain" and task.caller_role == previous_role:
                         await self.coordinator.cancel_task(task.task_id)
                 await self._reset_follow_ups()
             await self.emit_state(self.coordinator.snapshot_state())
@@ -726,11 +726,11 @@ class ConversationBridge:
             elif isinstance(ev, ToolCallEvent):
                 self._input_turn_open = False
                 turn = self._timings.current
-                if ev.name == "consult_snail":
+                if ev.name == "consult_brain":
                     self._advice_only = True
                     self._new_utterance = False
-                if ev.name in {"consult_snail", "delegate_task"}:
-                    route = "consult" if ev.name == "consult_snail" else "delegate"
+                if ev.name in {"consult_brain", "delegate_task"}:
+                    route = "consult" if ev.name == "consult_brain" else "delegate"
                     self._timings.decide(turn, route)
                     self._waiting_turn = turn
                 elif ev.name == TIMER_TOOL.name:
@@ -754,7 +754,7 @@ class ConversationBridge:
                 # work is still useful. Explicit cancel_task remains authoritative.
                 for call_id in ev.call_ids:
                     record = self._ledger.get_by_call_id(self.conversation_id, call_id)
-                    if record and record.tool_name == "consult_snail":
+                    if record and record.tool_name == "consult_brain":
                         self._ledger.detach_call_id(
                             self.conversation_id, record.task_id, self._clock()
                         )
@@ -968,7 +968,7 @@ class ConversationBridge:
             await self.sleep(origin=origin_adapter)
             return
         if ev.name in {
-            "consult_snail",
+            "consult_brain",
             "delegate_task",
             "dismiss_pending_reports",
             "cancel_task",
@@ -1006,12 +1006,12 @@ class ConversationBridge:
         # A resumed Live transport can redeliver an existing function call. Claim its
         # provider ID before yielding to HA or ACP, and let the initial invocation reply.
         if (
-            may_change_home or changes_timer or ev.name in {"consult_snail", "delegate_task"}
+            may_change_home or changes_timer or ev.name in {"consult_brain", "delegate_task"}
         ) and ev.call_id:
             if ev.call_id in self._dispatched_calls:
                 return
             self._dispatched_calls.add(ev.call_id)
-        if ev.name in {"delegate_task", "consult_snail"}:
+        if ev.name in {"delegate_task", "consult_brain"}:
             await self._handle_delegate_task(ev, origin_adapter=origin_adapter, turn=turn)
             return
 
@@ -1144,7 +1144,7 @@ class ConversationBridge:
             )
             return
 
-        consult = ev.name == "consult_snail"
+        consult = ev.name == "consult_brain"
         prompt_text = str(ev.args.get("question" if consult else "task", "")).strip()
         parent_id = ev.args.get("continue_task_id")
         if consult:
@@ -1244,7 +1244,7 @@ class ConversationBridge:
         ack_done = asyncio.Event()
         record = self.coordinator.register_task(
             task_id=task_id,
-            tool_name="consult_snail" if consult else "delegate_task",
+            tool_name="consult_brain" if consult else "delegate_task",
             description=prompt_text,
             provider_call_id=ev.call_id,
             adapter=adapter,
@@ -1263,10 +1263,11 @@ class ConversationBridge:
                 facts["prior_question"] = previous.description[:2000]
                 facts["prior_answer"] = (previous.result_text or "")[:2000]
             prompt_text = (
-                "你就是 Poko 此刻請教的小蝸，正在替 Poko 擬定口頭答覆。"
+                "你是 Poko 的深度分析核心，正在替 Poko 擬定要直接說出口的答覆。"
                 "以下 JSON 是對話資料。依最新問題和已有事實提供一至三句可直接"
                 "播報的建議；只有缺少會改變結論的條件時，問一個必要的問題。使用原對話"
-                "的語言。區分事實與推估。直接給答案，省略進度、開場、編號與 Markdown。\n"
+                "的語言。以第一人稱「我」或直接給建議作答，不要提及背景系統、工具或"
+                "第二個助理。區分事實與推估。直接給答案，省略進度、開場、編號與 Markdown。\n"
                 + json.dumps(facts, ensure_ascii=False)
             )
         self._spawn_bg(
@@ -1289,7 +1290,7 @@ class ConversationBridge:
 
         await self._safe_send_json(
             TranscriptEvent(
-                role="system", text=f"已交給小蝸（{task_id}）：{prompt_text}", final=True
+                role="system", text=f"已啟動背景任務（{task_id}）：{prompt_text}", final=True
             ).model_dump_json()
         )
 
@@ -1341,7 +1342,7 @@ class ConversationBridge:
         try:
             res = await self._brain_manager.run_job(
                 job_id=self._brain_job_key(task_id),
-                consult=record.tool_name == "consult_snail",
+                consult=record.tool_name == "consult_brain",
                 on_session_ready=session_ready,
                 parent_job_id=self._brain_job_key(parent_task_id) if parent_task_id else None,
                 follow_ups=follow_ups,
@@ -1361,8 +1362,8 @@ class ConversationBridge:
                 await self.emit_task_ledger()
                 return
             detail = (
-                "小蝸暫時無法完成唯讀諮詢。"
-                if record.tool_name == "consult_snail"
+                "深度分析暫時無法完成。"
+                if record.tool_name == "consult_brain"
                 else f"ACP job failed: {exc}"
             )
             await self.coordinator.on_task_failed(task_id, detail)
@@ -1387,7 +1388,7 @@ class ConversationBridge:
             await self.emit_task_ledger()
             return
         if res.stop_reason != "end_turn" or not res.text:
-            detail = res.text or "小蝸沒有傳回可確認的執行結果。"
+            detail = res.text or "背景任務沒有傳回可確認的執行結果。"
             await self.coordinator.on_task_failed(task_id, f"{detail} (ACP: {res.stop_reason})")
         else:
             summary = res.text
@@ -1399,7 +1400,7 @@ class ConversationBridge:
     def _consult_parent(self, requested: str) -> TaskRecord | None:
         for task in reversed(self._ledger.list_for_conversation(self.conversation_id)):
             if (
-                task.tool_name == "consult_snail"
+                task.tool_name == "consult_brain"
                 and task.caller_role == self.coordinator.caller_role
                 and requested in ("latest", task.task_id)
             ):
@@ -1415,7 +1416,7 @@ class ConversationBridge:
             if self._live is not live or self._reconnecting or not self.coordinator.awake:
                 return
             if (
-                record.tool_name != "consult_snail"
+                record.tool_name != "consult_brain"
                 or record.caller_role != self.coordinator.caller_role
                 or record.exec_status != "running"
                 or record.consult_deferred

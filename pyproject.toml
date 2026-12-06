@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "klh-poko"
-version = "0.5.2"
+version = "0.5.3"
 description = "Poko — full-duplex voice assistant with Gemini Live and ACP background tasks"
 readme = "README.md"
 license = { file = "LICENSE" }

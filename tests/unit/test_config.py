@@ -118,7 +118,7 @@ def test_allowlisted_home_tools_and_role_boundary() -> None:
     owner_tools = {t.name: t for t in build_live_tool_declarations(allow_delegation=True)}
     assert set(owner_tools) == {
         "home_control",
-        "consult_snail",
+        "consult_brain",
         "delegate_task",
         "dismiss_pending_reports",
         "cancel_task",

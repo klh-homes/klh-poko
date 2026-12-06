@@ -27,7 +27,7 @@ Say “Hey Jarvis” followed by the command. If several room satellites hear th
 
 During a reply, the client detects speech for local playback interruption and sends a barge-in event. The server tracks actual played sample positions and the end of playback. By default it allows 30 seconds for a follow-up. Microphone energy alone has a bounded three-second grace at the deadline. A user transcription or further playback renews the interval. TV dialogue can sound like user speech, so test placement and echo cancellation in the intended room.
 
-On timeout or an explicit request to rest, the server closes Live and sends a local farewell notice to the satellite. A running 小蝸 task selects the alternate farewell. The same LAN connection can wake again and receive any retained results.
+On timeout or an explicit request to rest, the server closes Live and sends a local farewell notice to the satellite. A running background task selects the alternate farewell. The same LAN connection can wake again and receive any retained results.
 
 ## Select a wake model
 

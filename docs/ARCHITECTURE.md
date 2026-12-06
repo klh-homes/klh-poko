@@ -51,15 +51,15 @@ A satellite registers with `hello(mode="standby")` and sends `wake_detected` on 
 ## Persona & ACP Isolation
 
 - Local Compose mounts `persona/` read-only. The server release packages it in the image and runs as the unprivileged `poko` user.
-- **Poko (Live)** receives `persona/SOUL.md` and the caller role in its system instructions. When a request needs 小蝸, Poko calls `delegate_task` and waits for an accepted response with a task ID before confirming the handoff.
-- **小蝸 (ACP)** receives the task from Poko. At startup the service writes `persona/AGENTS.md` as the worker's `workspace/AGENTS.md` and copies `persona/skills/` to `workspace/.agents/skills/`. Both Codex and agy use that workspace. 小蝸 returns the execution result, and Poko tracks and speaks it in the originating conversation.
+- **Poko (Live)** receives `persona/SOUL.md` and the caller role in its system instructions. When a request needs background execution, Poko calls `delegate_task` and waits for an accepted response with a task ID before confirming in first person.
+- **Background ACP worker** receives the task from Poko. At startup the service writes `persona/AGENTS.md` as the worker's `workspace/AGENTS.md` and copies `persona/skills/` to `workspace/.agents/skills/`. Both Codex and agy use that workspace. The worker returns the final execution result (`last_message_only=True`), and Poko tracks and speaks it naturally in the originating conversation without mentioning internal task IDs or a second assistant.
 - `agy` and `codex-acp` each receive their own **isolated writable `HOME` subdirectory** under the single persistent `POKO_STATE_DIR` volume (`/state/agy-home`, `/state/codex-home`, `/state/workspace`) so OAuth credentials survive container replacement without mutating `persona/` or splitting into multiple Docker volumes.
 - `AcpSession` discovers `configOptions` from `session/new`, sets `model` first, re-reads choices, then sets effort (`thought_level` / `reasoning_effort` / `effort`) and verifies the effective value.
 - Unattended `session/request_permission` calls from background ACP jobs use a bounded auto-deny policy so jobs never hang silently.
 
 ## Caller Role & Permissions
 
-Until speaker identification ships, anyone speaking through a satellite authenticated with `POKO_SATELLITE_TOKEN` has the `owner` voice role for Poko's HA tools and 小蝸. The role alone gives Poko no basis for attributing personal preferences to Kirin or Lesley. The configured HA area helps Poko resolve room-relative commands.
+Until speaker identification ships, anyone speaking through a satellite authenticated with `POKO_SATELLITE_TOKEN` has the `owner` voice role for Poko's HA tools and background ACP tasks. The role alone gives Poko no basis for attributing personal preferences to Kirin or Lesley. The configured HA area helps Poko resolve room-relative commands.
 
 Console management requires `POKO_OWNER_TOKEN` or its login cookie. An owner can simulate the `guest` voice role in the Console to test the guest HA allowlist and the `permissions.guest_can_delegate` policy.
 
@@ -67,7 +67,7 @@ Console management requires `POKO_OWNER_TOKEN` or its login cookie. An owner can
 
 Phase 4 is complete only after the installed Raspberry Pi 5 and conference speakerphone can identify Kirin and Lesley and return **unknown** for an unrecognized or uncertain voice. The proposed implementation uses a pretrained sherpa-onnx speaker embedding model on the Pi. Each person enrolls with several short phrases. On each spoken command, the satellite compares the utterance to the enrolled voices. A short, overlapping or ambiguous sample can return unknown. The next speaker in the conversation gets a fresh decision.
 
-Once Phase 4 ships, the server must grant `owner` for an utterance recognized as Kirin or Lesley and `guest` for a visitor, an uncertain match or an unavailable recognizer. Poko's HA tool calls and 小蝸 tasks must use the originating utterance's role. A new speaker's next command gets its own role, even in the same Live session.
+Once Phase 4 ships, the server must grant `owner` for an utterance recognized as Kirin or Lesley and `guest` for a visitor, an uncertain match or an unavailable recognizer. Poko's HA tool calls and background ACP tasks must use the originating utterance's role. A new speaker's next command gets its own role, even in the same Live session.
 
 For room acceptance, record correct matches, wrong-person matches and unknown results at the usual speaking distance. Include a visitor, a speaker change during a conversation, TV dialogue and a recording of an enrolled speaker. Verify that a visitor following an owner gets guest tool and delegation permissions. Repeat with recognition unavailable.
 

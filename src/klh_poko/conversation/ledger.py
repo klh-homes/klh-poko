@@ -17,10 +17,6 @@ DeliveryStatus = Literal[
 ]
 
 
-def report_intros_for(label: str) -> tuple[str, str]:
-    return f"小蝸任務 {label} 回報", f"Task {label} report"
-
-
 @dataclass(slots=True)
 class TaskRecord:
     conversation_id: str
@@ -44,7 +40,7 @@ class TaskRecord:
     updated_at: float = 0.0
     metadata: dict[str, Any] = field(default_factory=dict)
 
-    tool_name: Literal["delegate_task", "consult_snail"] = "delegate_task"
+    tool_name: Literal["delegate_task", "consult_brain"] = "delegate_task"
     caller_role: CallerRole = "owner"
     waiting_hint_sent: bool = False
     consult_deferred: bool = False
@@ -52,10 +48,6 @@ class TaskRecord:
     announce_on_wake: bool = False
     inline_answer: bool = False
     timing_turn: int | None = None
-
-    @property
-    def report_intros(self) -> tuple[str, str]:
-        return report_intros_for(self.task_id.removeprefix("t-"))
 
     def to_dict(self) -> dict[str, Any]:
         return {

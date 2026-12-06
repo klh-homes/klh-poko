@@ -37,7 +37,7 @@ from klh_poko.live.base import (
 )
 
 
-class Snail:
+class Brain:
     """Let each ACP job finish independently, including a late result after cancellation."""
 
     def __init__(self) -> None:
@@ -61,7 +61,7 @@ class Snail:
 class Room:
     def __init__(
         self,
-        snail: Snail,
+        brain: Brain,
         ledger: TaskLedger,
         name: str,
         role: CallerRole,
@@ -91,7 +91,7 @@ class Room:
             ledger=ledger,
             live_factory=make_live,
             transport=self.transport,
-            brain_manager=snail.manager,
+            brain_manager=brain.manager,
             home_executor=self.home,
             clock=lambda: self.now,
             idle_check_interval_seconds=0.01,
@@ -102,7 +102,7 @@ class Room:
         return self.adapters[-1]
 
     def consult(self, call_id: str, question: str, **args: str) -> None:
-        self.live.push(ToolCallEvent(call_id, "consult_snail", {"question": question, **args}))
+        self.live.push(ToolCallEvent(call_id, "consult_brain", {"question": question, **args}))
 
     async def reply(self, call_id: str) -> dict[str, Any]:
         await _wait_for(lambda: any(r["call_id"] == call_id for r in self.live.tool_responses))
@@ -131,13 +131,13 @@ class Room:
 
 @asynccontextmanager
 async def awake(
-    snail: Snail,
+    brain: Brain,
     ledger: TaskLedger,
     name: str = "bedroom",
     role: CallerRole = "owner",
     guest_can_delegate: bool = True,
 ) -> AsyncIterator[Room]:
-    room = Room(snail, ledger, name, role, guest_can_delegate)
+    room = Room(brain, ledger, name, role, guest_can_delegate)
     await room.bridge.start()
     try:
         await room.bridge.wake()
@@ -147,10 +147,10 @@ async def awake(
 
 
 async def test_advice_clarification_and_one_explicit_home_command() -> None:
-    snail, ledger = Snail(), TaskLedger()
-    async with awake(snail, ledger) as room:
+    brain, ledger = Brain(), TaskLedger()
+    async with awake(brain, ledger) as room:
         assert room.live.config is not None
-        tool = next(t for t in room.live.config.tools if t.name == "consult_snail")
+        tool = next(t for t in room.live.config.tools if t.name == "consult_brain")
         assert tool.parameters["required"] == ["question"]
         assert {"question", "context", "continue_task_id"} <= tool.parameters["properties"].keys()
 
@@ -161,12 +161,12 @@ async def test_advice_clarification_and_one_explicit_home_command() -> None:
         room.live.push(TranscriptDeltaEvent("user", question, final=True))
         room.consult("ask", question, context=context, effort="high")
         room.consult("ask", question, context=context)  # Same provider call delivered twice.
-        await snail.finish(0, clarification)
+        await brain.finish(0, clarification)
         first = await room.reply("ask")
         assert first["will_continue"] is False
         assert first["result"]["result"] == clarification
         assert len(room.live.tool_responses) == 1
-        first_args = snail.manager.run_job.await_args.kwargs
+        first_args = brain.manager.run_job.await_args.kwargs
         assert first_args["consult"] is True and first_args["effort"] == "medium"
         assert question in first_args["prompt"] and context in first_args["prompt"]
         first_record = ledger.get("bedroom", first["result"]["task_id"])
@@ -177,10 +177,10 @@ async def test_advice_clarification_and_one_explicit_home_command() -> None:
         answer = "可以先設二十七度，睡前再依體感微調。"
         room.live.push(TranscriptDeltaEvent("user", preference, final=True))
         room.consult("follow", preference, continue_task_id=first_record.task_id)
-        await snail.finish(1, answer)
+        await brain.finish(1, answer)
         second = await room.reply("follow")
         assert second["result"]["result"] == answer
-        follow = snail.manager.run_job.await_args.kwargs
+        follow = brain.manager.run_job.await_args.kwargs
         assert follow["consult"] is True
         assert follow["parent_job_id"] == first_args["job_id"]
         assert preference in follow["prompt"]
@@ -198,18 +198,18 @@ async def test_advice_clarification_and_one_explicit_home_command() -> None:
         room.home.execute_home_control.assert_awaited_once()
         call = room.home.execute_home_control.await_args
         assert call.args == (args,) and call.kwargs["caller_role"] == "owner"
-        assert snail.manager.run_job.await_count == 2
+        assert brain.manager.run_job.await_count == 2
         assert len(ledger.list_for_conversation("bedroom")) == 2
 
 
 async def test_late_input_transcription_does_not_allow_an_action_during_consult() -> None:
-    snail, ledger = Snail(), TaskLedger()
-    async with awake(snail, ledger) as room:
+    brain, ledger = Brain(), TaskLedger()
+    async with awake(brain, ledger) as room:
         pcm = b"\xe8\x03" * INPUT_FRAME_SAMPLES
         await room.bridge.handle_client_audio(AudioFrame(FRAME_KIND_CLIENT_PCM16K, 0, 0, 0, pcm))
         room.live.push(TranscriptDeltaEvent("user", "我想問"))
         room.consult("question", "適合設成幾度？")
-        await _wait_for(lambda: len(snail.results) == 1)
+        await _wait_for(lambda: len(brain.results) == 1)
         room.live.push(TranscriptDeltaEvent("user", "冷氣的設定。", final=True))
         args = {"area": "臥室", "domain": "climate", "action": "set_temperature", "value": 27}
         room.live.push(ToolCallEvent("premature", "home_control", args))
@@ -227,10 +227,10 @@ async def test_late_input_transcription_does_not_allow_an_action_during_consult(
 
 
 async def test_wait_hint_is_once_and_its_audio_cannot_settle_the_answer() -> None:
-    snail, ledger = Snail(), TaskLedger()
-    async with awake(snail, ledger) as room:
+    brain, ledger = Brain(), TaskLedger()
+    async with awake(brain, ledger) as room:
         room.consult("slow", "怎麼調比較好？")
-        await _wait_for(lambda: len(snail.results) == 1)
+        await _wait_for(lambda: len(brain.results) == 1)
         room.now = 2.9
         await asyncio.sleep(0.04)  # Let the 10 ms watchdog observe the clock below threshold.
         assert room.live.tool_responses == []
@@ -256,7 +256,7 @@ async def test_wait_hint_is_once_and_its_audio_cannot_settle_the_answer() -> Non
         )
         room.now = 7
         answer = "選低速模式會比較安靜。"
-        await snail.finish(0, answer)
+        await brain.finish(0, answer)
         await _wait_for(lambda: len(room.live.tool_responses) == 2)
         final = room.live.tool_responses[-1]
         assert not final["will_continue"] and final["result"]["result"] == answer
@@ -265,15 +265,15 @@ async def test_wait_hint_is_once_and_its_audio_cannot_settle_the_answer() -> Non
         assert record.delivery_status == "speaking" and record.played_samples == 0
         await room.play(record, answer)
         assert len(room.live.tool_responses) == 2
-        snail.manager.run_job.assert_awaited_once()
+        brain.manager.run_job.assert_awaited_once()
 
 
 async def test_acked_prefix_of_inline_answer_does_not_confirm_full_recommendation() -> None:
-    snail, ledger = Snail(), TaskLedger()
-    async with awake(snail, ledger) as room:
+    brain, ledger = Brain(), TaskLedger()
+    async with awake(brain, ledger) as room:
         room.consult("ask", "書房的風速怎麼設？")
         answer = "先用低速。覺得太悶再開窗。"
-        await snail.finish(0, answer)
+        await brain.finish(0, answer)
         final = await room.reply("ask")
         record = ledger.get("bedroom", final["result"]["task_id"])
         assert record is not None
@@ -291,14 +291,14 @@ async def test_acked_prefix_of_inline_answer_does_not_confirm_full_recommendatio
         )
         assert record.delivery_status != "spoken" and record.played_samples == 0
         assert len(room.live.tool_responses) == 1
-        snail.manager.run_job.assert_awaited_once()
+        brain.manager.run_job.assert_awaited_once()
 
 
 async def test_correction_supersedes_late_result_and_retry() -> None:
-    snail, ledger = Snail(), TaskLedger()
-    async with awake(snail, ledger) as room:
+    brain, ledger = Brain(), TaskLedger()
+    async with awake(brain, ledger) as room:
         room.consult("first", "哪台比較快？")
-        await _wait_for(lambda: len(snail.results) == 1)
+        await _wait_for(lambda: len(brain.results) == 1)
         await room.bridge.handle_barge_in(played_sample_pos=0)
         room.live.push(ToolCallCancellationEvent(["first"]))
         original = ledger.list_for_conversation("bedroom")[0]
@@ -308,30 +308,30 @@ async def test_correction_supersedes_late_result_and_retry() -> None:
         room.live.push(TranscriptDeltaEvent("user", correction, final=True))
         room.consult("revision", correction, continue_task_id="latest")
         room.consult("revision", correction, continue_task_id="latest")
-        await _wait_for(lambda: len(snail.results) == 2)
-        await snail.finish(0, "舊建議是甲。")
+        await _wait_for(lambda: len(brain.results) == 2)
+        await brain.finish(0, "舊建議是甲。")
         answer = "乙比較省電。"
-        await snail.finish(1, answer)
+        await brain.finish(1, answer)
         reply = await room.reply("revision")
         assert reply["result"]["result"] == answer
         record = ledger.get("bedroom", reply["result"]["task_id"])
         assert record is not None
         await room.play(record, answer)
         assert "舊建議是甲" not in str(room.live.tool_responses + room.live.text_contexts)
-        assert len(snail.results) == 2
+        assert len(brain.results) == 2
 
 
 async def test_waiting_room_retains_result_without_cross_room_replay_or_redispatch() -> None:
-    snail, ledger = Snail(), TaskLedger()
-    async with awake(snail, ledger) as bedroom, awake(snail, ledger, "kitchen") as kitchen:
+    brain, ledger = Brain(), TaskLedger()
+    async with awake(brain, ledger) as bedroom, awake(brain, ledger, "kitchen") as kitchen:
         bedroom.consult("shared-provider-id", "依臥室條件選哪台？")
-        await _wait_for(lambda: len(snail.results) == 1)
+        await _wait_for(lambda: len(brain.results) == 1)
         (original,) = ledger.list_for_conversation("bedroom")
         kitchen.consult("shared-provider-id", "剛才的結果？", continue_task_id=original.task_id)
         assert (await kitchen.reply("shared-provider-id"))["result"].get("error")
         await bedroom.bridge.sleep()
         answer = "臥室適合運轉聲較小的乙款。"
-        await snail.finish(0, answer)
+        await brain.finish(0, answer)
         await _wait_for(lambda: original.delivery_status == "retained_in_console")
         await bedroom.bridge.wake()
         await _wait_for(lambda: len(bedroom.live.text_contexts) == 1)
@@ -342,35 +342,35 @@ async def test_waiting_room_retains_result_without_cross_room_replay_or_redispat
         await bedroom.bridge.sleep()
         await bedroom.bridge.wake()
         assert bedroom.live.text_contexts == []
-        snail.manager.run_job.assert_awaited_once()
+        brain.manager.run_job.assert_awaited_once()
 
 
 async def test_guest_cannot_use_hidden_tool_or_continue_owner_consult() -> None:
-    snail, ledger = Snail(), TaskLedger()
-    async with awake(snail, ledger, role="guest", guest_can_delegate=False) as guest:
+    brain, ledger = Brain(), TaskLedger()
+    async with awake(brain, ledger, role="guest", guest_can_delegate=False) as guest:
         assert guest.live.config is not None
-        assert "consult_snail" not in {t.name for t in guest.live.config.tools}
+        assert "consult_brain" not in {t.name for t in guest.live.config.tools}
         guest.consult("guess", "請給我建議。")
         assert (await guest.reply("guess"))["result"].get("error")
-        snail.manager.run_job.assert_not_awaited()
+        brain.manager.run_job.assert_not_awaited()
 
-    async with awake(snail, ledger, "study") as room:
+    async with awake(brain, ledger, "study") as room:
         room.consult("owner", "這是主人的書房條件。")
-        await _wait_for(lambda: len(snail.results) == 1)
+        await _wait_for(lambda: len(brain.results) == 1)
         await room.bridge.apply_runtime_override(RuntimeOverrideMessage(simulated_role="guest"))
         room.consult("guest", "沿用剛才的條件。", continue_task_id="latest")
         assert (await room.reply("guest"))["result"].get("error")
         private_answer = "這是主人的私人建議。"
-        await snail.finish(0, private_answer)
+        await brain.finish(0, private_answer)
         (owner_record,) = ledger.list_for_conversation("study")
         await _wait_for(lambda: owner_record.exec_status != "running")
         assert private_answer not in str(room.live.tool_responses + room.live.text_contexts)
-        snail.manager.run_job.assert_awaited_once()
+        brain.manager.run_job.assert_awaited_once()
 
 
 async def test_home_result_finishing_after_role_change_stays_out_of_guest_context() -> None:
-    snail, ledger = Snail(), TaskLedger()
-    async with awake(snail, ledger) as room:
+    brain, ledger = Brain(), TaskLedger()
+    async with awake(brain, ledger) as room:
         started, release, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
         private_result = "owner-only-bedroom-state"
 
@@ -387,18 +387,18 @@ async def test_home_result_finishing_after_role_change_stays_out_of_guest_contex
         release.set()
         await asyncio.wait_for(returned.wait(), 1)
         room.consult("guest-advice", "有哪些條件可以參考？")
-        await snail.finish(0, "請告訴我房間大小。")
+        await brain.finish(0, "請告訴我房間大小。")
         await room.reply("guest-advice")
-        assert private_result not in snail.manager.run_job.await_args.kwargs["prompt"]
+        assert private_result not in brain.manager.run_job.await_args.kwargs["prompt"]
         assert private_result not in str(room.live.text_contexts + room.live.tool_responses)
 
 
 async def test_slow_consult_releases_live_call_and_reports_same_job_after_next_request() -> None:
-    snail, ledger = Snail(), TaskLedger()
-    async with awake(snail, ledger) as room:
+    brain, ledger = Brain(), TaskLedger()
+    async with awake(brain, ledger) as room:
         room.live.push(TranscriptDeltaEvent("user", "哪個做法好？", final=True))
         room.consult("ask", "哪個做法好？")
-        await _wait_for(lambda: len(snail.results) == 1)
+        await _wait_for(lambda: len(brain.results) == 1)
         (record,) = ledger.list_for_conversation("bedroom")
         room.now = 11.9
         assert (await room.reply("ask"))["will_continue"]
@@ -419,7 +419,7 @@ async def test_slow_consult_releases_live_call_and_reports_same_job_after_next_r
         assert (await room.reply("off"))["result"]["ok"]
         room.home.execute_home_control.assert_awaited_once()
         answer = "安靜的環境可以選低風速。"
-        await snail.finish(0, answer)
+        await brain.finish(0, answer)
         await _wait_for(lambda: record.exec_status == "completed")
         assert room.live.text_contexts == []
         room.live.push(ModelIdleEvent())
@@ -427,16 +427,16 @@ async def test_slow_consult_releases_live_call_and_reports_same_job_after_next_r
         assert answer in room.live.text_contexts[0] and not record.inline_answer
         await room.play(record, answer)
         assert len(room.live.tool_responses) == 3
-        snail.manager.run_job.assert_awaited_once()
-        assert snail.manager.run_job.await_args.kwargs["consult"] is True
+        brain.manager.run_job.assert_awaited_once()
+        assert brain.manager.run_job.await_args.kwargs["consult"] is True
 
 
 async def test_deadline_during_another_turn_is_silent_and_stays_cancellable() -> None:
-    snail, ledger = Snail(), TaskLedger()
-    async with awake(snail, ledger) as room:
+    brain, ledger = Brain(), TaskLedger()
+    async with awake(brain, ledger) as room:
         room.live.push(TranscriptDeltaEvent("user", "哪個比較好？", final=True))
         room.consult("ask", "哪個比較好？")
-        await _wait_for(lambda: len(snail.results) == 1)
+        await _wait_for(lambda: len(brain.results) == 1)
         room.live.push(TranscriptDeltaEvent("user", "還有另外一件事。", final=True))
         await _wait_for(
             lambda: any("還有另外一件事" in t.get("text", "") for t in room.transport.texts)
@@ -446,7 +446,7 @@ async def test_deadline_during_another_turn_is_silent_and_stays_cancellable() ->
         assert notice["scheduling"] == "SILENT" and not notice["will_continue"]
         (record,) = ledger.list_for_conversation("bedroom")
         await room.bridge.handle_cancel_task(record.task_id)
-        await snail.finish(0, "已取消的舊建議。")
+        await brain.finish(0, "已取消的舊建議。")
         assert record.exec_status == "cancelled" and record.delivery_status == "suppressed"
         assert len(room.live.tool_responses) == 1 and not room.live.text_contexts
-        snail.manager.run_job.assert_awaited_once()
+        brain.manager.run_job.assert_awaited_once()

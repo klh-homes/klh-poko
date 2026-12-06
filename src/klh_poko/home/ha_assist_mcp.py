@@ -25,11 +25,13 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 # Reserved Poko orchestration tool names that an upstream MCP server must never shadow.
 RESERVED_LIVE_TOOL_NAMES = frozenset(
     {
-        "consult_snail",
+        "consult_brain",
         "delegate_task",
+        "dismiss_pending_reports",
         "cancel_task",
         "check_task_status",
         "home_control",
+        "room_timer",
         "sleep_conversation",
     }
 )
