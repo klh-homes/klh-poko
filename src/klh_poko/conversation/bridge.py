@@ -158,6 +158,7 @@ class ConversationBridge:
         self._lifecycle_lock = asyncio.Lock()
         self.device_timers: DeviceTimers | None = None
         self._local_wake = False
+        self._satellite_area: str | None = None
         self._closed = False
         self._task_counter = 0
 
@@ -282,6 +283,11 @@ class ConversationBridge:
 
     async def hello(self, hello: HelloMessage) -> None:
         self._local_wake = hello.mode == "standby"
+        self._satellite_area = (
+            self._persona.config.home.satellite_areas.get(hello.satellite_id)
+            if self._local_wake
+            else None
+        )
         if self._local_wake:
             await self.emit_state(self.coordinator.snapshot_state())
         else:
@@ -555,6 +561,11 @@ class ConversationBridge:
             system_instruction=(
                 f"{self._persona.build_live_system_instruction()}\n\n"
                 f"Current caller role: {self.coordinator.caller_role}."
+                + (
+                    f" Current satellite HA area: {self._satellite_area}."
+                    if self._satellite_area
+                    else ""
+                )
             ),
             thinking_level=self._live_thinking_level,
             tools=build_live_tool_declarations(

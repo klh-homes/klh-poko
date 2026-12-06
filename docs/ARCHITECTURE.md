@@ -59,15 +59,17 @@ A satellite registers with `hello(mode="standby")` and sends `wake_detected` on 
 
 ## Caller Role & Permissions
 
-Every audio connection carries `caller_role` (`owner` | `guest`):
-- Authenticated Web Console (`POKO_OWNER_TOKEN` → HttpOnly Cookie) runs as `owner`.
-- Shared-room satellites authenticate as `guest`. Their role permits delegation to 小蝸 by default and limits fast HA tools to the guest allowlist. Set `permissions.guest_can_delegate: false` to disable guest task tools. The server enforces these permissions independently of the speaker match.
+Until speaker identification ships, anyone speaking through a satellite authenticated with `POKO_SATELLITE_TOKEN` has the `owner` voice role for Poko's HA tools and 小蝸. The role alone gives Poko no basis for attributing personal preferences to Kirin or Lesley. The configured HA area helps Poko resolve room-relative commands.
+
+Console management requires `POKO_OWNER_TOKEN` or its login cookie. An owner can simulate the `guest` voice role in the Console to test the guest HA allowlist and the `permissions.guest_can_delegate` policy.
 
 ### Phase 4 speaker identification
 
 Phase 4 is complete only after the installed Raspberry Pi 5 and conference speakerphone can identify Kirin and Lesley and return **unknown** for an unrecognized or uncertain voice. The proposed implementation uses a pretrained sherpa-onnx speaker embedding model on the Pi. Each person enrolls with several short phrases. On each spoken command, the satellite compares the utterance to the enrolled voices. A short, overlapping or ambiguous sample can return unknown. The next speaker in the conversation gets a fresh decision.
 
-For room acceptance, record correct matches, wrong-person matches and unknown results at the usual speaking distance. Include a visitor, a speaker change during a conversation, TV dialogue and a recording of an enrolled speaker. Review the results before deciding which actions, if any, can use a voice match for authorization. A match alone leaves the satellite's guest permissions in place.
+Once Phase 4 ships, the server must grant `owner` for an utterance recognized as Kirin or Lesley and `guest` for a visitor, an uncertain match or an unavailable recognizer. Poko's HA tool calls and 小蝸 tasks must use the originating utterance's role. A new speaker's next command gets its own role, even in the same Live session.
+
+For room acceptance, record correct matches, wrong-person matches and unknown results at the usual speaking distance. Include a visitor, a speaker change during a conversation, TV dialogue and a recording of an enrolled speaker. Verify that a visitor following an owner gets guest tool and delegation permissions. Repeat with recognition unavailable.
 
 ## Rollout Phases
 

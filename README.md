@@ -28,6 +28,12 @@ The [Phase 0–4 roadmap](docs/ARCHITECTURE.md#rollout-phases) summarizes each m
 - **Smart Home**:
   - Fast Live voice commands use Home Assistant's native Assist MCP (`/api/mcp/assist`, `home.mode: assist_mcp`) with Owner/Guest role guardrails (legacy REST `home_control` remains available via `home.mode: rest`); full community `ha-mcp` runs behind the ACP slow brain.
 
+### 房間衛星的語音權限
+
+聲紋辨識上線前，任何人透過已驗證的衛星說話，都可以用 owner 語音權限操作 HA、請教或交辦小蝸。Poko 需要區分 Kirin 與 Lesley 的個人偏好時，會詢問說話者。登入 Console 管理功能需要獨立的 owner 憑證。[Phase 4 逐句授權規劃](docs/ARCHITECTURE.md#phase-4-speaker-identification)
+
+在 `persona.yaml` 的 `home.satellite_areas` 將 `POKO_SATELLITE_ID` 對應到 HA 房間 ID。說「開燈」時，Poko 可使用衛星所在房間；說「開餐廳的燈」時，以明說的餐廳為準。目標仍不明確時，Poko 會先問。
+
 ## Household memory and HA skills
 
 Set `HINDSIGHT_MCP_URL` to the Streamable HTTP endpoint already scoped to the `shared-poko` bank, and `HINDSIGHT_MCP_TOKEN` to the household bearer. Both settings enable the optional `hindsight` server for 小蝸. Its independent community HA server uses `HA_MCP_URL`, plus `HA_MCP_TOKEN` if that endpoint requires a bearer token. Poko's own Assist tools use `HA_URL` and `HA_TOKEN`.

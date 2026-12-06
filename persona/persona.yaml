@@ -35,6 +35,11 @@ home:
   #   "rest"       = Legacy single home_control REST wrapper
   mode: assist_mcp
   mcp_path: /api/mcp/assist
+  # Exact POKO_SATELLITE_ID -> HA area ID. Web Console has no fixed area.
+  satellite_areas:
+    dining-room: dining_room
+    primary-bedroom: primary_bedroom
+    secondary-bedroom: secondary_bedroom
   allowlisted_domains:
     - light
     - switch

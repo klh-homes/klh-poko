@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import uvicorn
 from fastapi import (
@@ -254,15 +254,12 @@ def create_app(
     app.state.web_dir = web_dir
     app.state.ledger = ledger
 
-    def resolve_role(
+    def credential_kind(
         *,
         session_cookie: str | None,
         auth_header: str | None,
         allow_dev: bool = True,
-    ) -> CallerRole | None:
-        if allow_dev and cfg.poko_insecure_dev_mode:
-            return "owner"
-
+    ) -> Literal["owner", "satellite"] | None:
         if session_cookie and session_cookie in owner_sessions:
             return "owner"
 
@@ -273,8 +270,13 @@ def create_app(
         if _constant_time_eq(bearer, cfg.poko_owner_token):
             return "owner"
         if _constant_time_eq(bearer, cfg.poko_satellite_token):
-            return "guest"
+            return "satellite"
+        if allow_dev and cfg.poko_insecure_dev_mode:
+            return "owner"
         return None
+
+    # Until speaker identification ships, every authenticated voice connection has this role.
+    role: CallerRole = "owner"
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
@@ -333,11 +335,11 @@ def create_app(
         request: Request,
         poko_session: str | None = Cookie(default=None),
     ) -> dict[str, Any]:
-        role = resolve_role(
+        credential = credential_kind(
             session_cookie=poko_session,
             auth_header=request.headers.get("authorization"),
         )
-        if role is None:
+        if credential is None:
             raise HTTPException(status_code=401, detail="Authentication required")
         return {
             "caller_role": role,
@@ -345,26 +347,29 @@ def create_app(
             "enabled_mcp_servers": list(loaded_persona.enabled_mcp_servers().keys()),
             **(
                 {"gemini_project_usage": project_ledger.snapshot()}
-                if role == "owner" and project_ledger is not None
+                if credential == "owner" and project_ledger is not None
                 else {}
             ),
         }
 
     def require_console_owner(request: Request) -> None:
         auth = request.headers.get("authorization")
-        role = resolve_role(
+        credential = credential_kind(
             session_cookie=request.cookies.get(SESSION_COOKIE_NAME),
             auth_header=auth,
             allow_dev=False,
         )
-        if role != "owner":
-            raise HTTPException(status_code=401 if role is None else 403, detail="Owner required")
+        if credential != "owner":
+            raise HTTPException(
+                status_code=401 if credential is None else 403, detail="Owner required"
+            )
         if request.method != "GET":
             # Browsers attach Origin to these methods. A native client may omit it
             # only when it explicitly presents the owner bearer credential.
             if not is_console_origin_allowed(request) or (
                 request.headers.get("origin") is None
-                and resolve_role(session_cookie=None, auth_header=auth, allow_dev=False) != "owner"
+                and credential_kind(session_cookie=None, auth_header=auth, allow_dev=False)
+                != "owner"
             ):
                 raise HTTPException(status_code=403, detail="Same-origin owner request required")
 
@@ -433,11 +438,11 @@ def create_app(
             await ws.close(code=WS_CLOSE_UNAUTHORIZED, reason="Cross-origin WebSocket rejected")
             return
 
-        role = resolve_role(
+        credential = credential_kind(
             session_cookie=ws.cookies.get(SESSION_COOKIE_NAME),
             auth_header=ws.headers.get("authorization"),
         )
-        if role is None:
+        if credential is None:
             # Uvicorn rejects pre-accept closes as HTTP 403 on the wire; Starlette TestClient
             # exposes WS_CLOSE_UNAUTHORIZED (4401). Both cleanly block unauthenticated clients.
             await ws.close(code=WS_CLOSE_UNAUTHORIZED, reason="Unauthorized")
@@ -574,6 +579,8 @@ def create_app(
                         await bridge.sleep()
                     elif msg_type == "runtime_override":
                         ov = RuntimeOverrideMessage.model_validate(payload)
+                        if credential == "satellite":
+                            ov.simulated_role = None
                         await bridge.apply_runtime_override(ov)
                     else:
                         raise ValueError(f"Unsupported control message type: {msg_type!r}")

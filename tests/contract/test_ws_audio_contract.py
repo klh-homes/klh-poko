@@ -184,6 +184,38 @@ def test_ws_origin_validation_blocks_cross_origin_cookie_and_allows_same_origin(
         assert initial["caller_role"] == "owner"
 
 
+@pytest.mark.parametrize("loopback_dev", [False, True])
+def test_satellite_has_owner_voice_access_and_cannot_simulate_roles(
+    tmp_path: Path, loopback_dev: bool
+) -> None:
+    headers = {"Authorization": "Bearer sat-secret"}
+    with _make_client(tmp_path, host="127.0.0.1", insecure_dev_mode=loopback_dev) as client:
+        with client.websocket_connect("/ws/audio", headers=headers) as ws:
+            assert ws.receive_json()["caller_role"] == "owner"
+            assert ws.receive_json()["type"] == "task_ledger"
+            ws.send_json({"type": "runtime_override", "simulated_role": "guest"})
+            ws.send_json({"type": "runtime_override", "live_thinking_level": "HIGH"})
+            state = ws.receive_json()
+            assert (state["caller_role"], state["live_thinking_level"]) == ("owner", "HIGH")
+        status = client.get("/api/status", headers=headers).json()
+        assert status["caller_role"] == "owner"
+        assert "gemini_project_usage" not in status
+        for path in ("/api/turn-timings", "/api/room-arbitration", "/api/gemini-usage"):
+            assert client.get(path, headers=headers).status_code == 403
+        assert client.post("/api/login", json={"token": "sat-secret"}).status_code == 401
+
+
+def test_console_owner_can_simulate_guest_and_return_to_owner(tmp_path: Path) -> None:
+    with _make_client(tmp_path) as client:
+        assert client.post("/api/login", json={"token": "owner-secret"}).status_code == 200
+        with client.websocket_connect("/ws/audio") as ws:
+            assert ws.receive_json()["caller_role"] == "owner"
+            assert ws.receive_json()["type"] == "task_ledger"
+            for role in ("guest", "owner"):
+                ws.send_json({"type": "runtime_override", "simulated_role": role})
+                assert ws.receive_json()["caller_role"] == role
+
+
 def test_ws_audio_header_auth_and_barge_in_flush(tmp_path: Path) -> None:
     client = _make_client(tmp_path)
 
@@ -193,7 +225,7 @@ def test_ws_audio_header_auth_and_barge_in_flush(tmp_path: Path) -> None:
     ) as ws:
         initial = ws.receive_json()
         assert initial["type"] == "state"
-        assert initial["caller_role"] == "guest"
+        assert initial["caller_role"] == "owner"
         ledger_init = ws.receive_json()
         assert ledger_init["type"] == "task_ledger"
 

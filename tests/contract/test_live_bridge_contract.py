@@ -1433,6 +1433,43 @@ async def test_assist_failure_preserves_attempt_and_handoff_guidance(
         await bridge.close()
 
 
+@pytest.mark.parametrize(
+    ("device", "mode", "expected"),
+    [
+        ("primary-bedroom", "standby", "primary_bedroom"),
+        ("unknown-room", "standby", None),
+        ("primary-bedroom", "woke", None),
+    ],
+)
+def test_live_receives_only_configured_satellite_area(
+    tmp_path: Path, device: str, mode: str, expected: str | None
+) -> None:
+    live = ScriptedFakeLiveAdapter(0)
+    app = create_app(
+        ServerSettings(
+            poko_satellite_token="room", poko_persona_dir=REPO_PERSONA, poko_state_dir=tmp_path
+        ),
+        live_factory=lambda: live,
+    )
+    with (
+        TestClient(app) as client,
+        client.websocket_connect("/ws/audio", headers={"Authorization": "Bearer room"}) as ws,
+    ):
+        ws.receive_json()
+        ws.receive_json()
+        ws.send_json({"type": "hello", "mode": mode, "satellite_id": device})
+        if mode == "standby":
+            assert not ws.receive_json()["awake"]
+            ws.send_json({"type": "wake_detected"})
+        assert ws.receive_json()["awake"]
+        assert live.config is not None
+        instruction = live.config.system_instruction
+        if expected:
+            assert f"Current satellite HA area: {expected}." in instruction
+        else:
+            assert "Current satellite HA area:" not in instruction
+
+
 @pytest.mark.parametrize("same_utterance", [True, False])
 def test_room_wake_routing_and_tool_delivery(tmp_path: Path, same_utterance: bool) -> None:
     home = _FakeHomeExecutor()
