@@ -1590,3 +1590,56 @@ def test_room_wake_routing_and_tool_delivery(tmp_path: Path, same_utterance: boo
                 if r["result"].get("status") == "completed"
             )
             assert f"room-item-{index}" in report and f"room-item-{1 - index}" not in report
+
+
+def test_local_timer_survives_live_idle_and_reconnect_without_provider_usage(
+    tmp_path: Path,
+) -> None:
+    live = ScriptedFakeLiveAdapter(1)
+    persona = load_persona(REPO_PERSONA)
+    persona.config.live.idle_timeout_seconds = 0.7
+    app = create_app(
+        ServerSettings(poko_state_dir=tmp_path, poko_satellite_token="room", poko_wake_window_ms=0),
+        persona=persona,
+        live_factory=lambda: live,
+    )
+    with TestClient(app) as client:
+        portal = client.portal
+        assert portal
+        headers = {"Authorization": "Bearer room"}
+        hello = {
+            "type": "hello",
+            "satellite_id": "kitchen",
+            "mode": "standby",
+            "local_timers": True,
+        }
+        with client.websocket_connect("/ws/audio", headers=headers) as ws:
+            ws.receive_json()
+            ws.receive_json()
+            ws.send_json(hello)
+            assert ws.receive_json()["timers"] == []
+            assert not ws.receive_json()["awake"]
+            ws.send_json({"type": "wake_detected"})
+            assert ws.receive_json()["awake"]
+            assert live.config and "room_timer" in {t.name for t in live.config.tools}
+            call = ToolCallEvent(
+                call_id="five-minutes", name="room_timer", args={"action": "create", "seconds": 300}
+            )
+            portal.call(live.push, call)
+            schedule = ws.receive_json()
+            assert schedule["type"] == "timer_schedule" and len(schedule["timers"]) == 1
+            assert not live.tool_responses
+            ws.send_json({"type": "timer_ack", "token": schedule["token"], "armed": True})
+            portal.call(_wait_for, lambda: bool(live.tool_responses))
+            assert live.tool_responses[0]["result"]["ok"]
+            portal.call(live.push, call)  # duplicated provider call
+            portal.call(_wait_for, lambda: live.closed)
+        with client.websocket_connect("/ws/audio", headers=headers) as ws:
+            ws.receive_json()
+            ws.receive_json()
+            ws.send_json(hello)
+            restored = ws.receive_json()
+            assert [t["id"] for t in restored["timers"]] == [schedule["timers"][0]["id"]]
+            assert 0 < restored["timers"][0]["remaining_ms"] < 300_000
+            assert not ws.receive_json()["awake"]
+            assert live.closed and live.audio_in == []

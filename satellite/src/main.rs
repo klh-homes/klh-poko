@@ -3,6 +3,7 @@ mod evaluate;
 mod protocol;
 mod session;
 mod signature;
+mod timers;
 mod wake;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -113,23 +114,28 @@ async fn main() -> Result<()> {
     let name = env::var("POKO_SATELLITE_ID")
         .or_else(|_| env::var("HOSTNAME"))
         .context("missing satellite ID")?;
+    // Keep the output stream and its local alarm clock alive through reconnects.
+    let (mic_tx, mut mic) = mpsc::channel(50);
+    let (ack_tx, mut acks) = watch::channel(audio::Ack::default());
+    let mut speaker = Speakerphone::open(mic_tx, ack_tx)?;
     loop {
         let mut req = request.clone();
         req.headers_mut().insert("authorization", bearer.clone());
         let result: Result<()> = async {
             let (mut ws, _) = timeout(Duration::from_secs(10), connect_async(req)).await??;
             detector.reset()?;
-            let (mic_tx, mic) = mpsc::channel(50);
-            let (ack_tx, acks) = watch::channel(audio::Ack::default());
-            let mut speaker = Speakerphone::open(mic_tx, ack_tx)?;
-            Session {
+            while mic.try_recv().is_ok() {}
+            acks.borrow_and_update();
+            let result = Session {
                 name: &name,
                 detector: &mut detector,
                 threshold,
                 assets: &assets,
             }
-            .run(&mut ws, &mut speaker, mic, acks)
-            .await
+            .run(&mut ws, &mut speaker, &mut mic, &mut acks)
+            .await;
+            speaker.reset_connection()?;
+            result
         }
         .await;
         if let Err(err) = result {

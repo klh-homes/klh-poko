@@ -1,3 +1,4 @@
+import { applyTimerSchedule, enableTimerAudio, timerDevice } from "./timers.js";
 import { openCalibration } from "./calibration.js";
 import { openTimings } from "./timings.js";
 import { openUsage } from "./usage.js";
@@ -210,7 +211,8 @@ function connectWs() {
     els.sleepBtn.disabled = false;
     els.interruptBtn.disabled = false;
     logLine("system", "WebSocket connected");
-    sendJson({ type: "hello", satellite_id: "web-console", mode: "woke" });
+    const id = timerDevice();
+    sendJson({ type: "hello", satellite_id: id ?? "web-console", mode: "woke", local_timers: Boolean(id) });
   };
 
   ws.onclose = async (ev) => {
@@ -240,7 +242,10 @@ function connectWs() {
   ws.onmessage = (ev) => {
     if (typeof ev.data === "string") {
       const msg = JSON.parse(ev.data);
-      if (msg.type === "state") {
+      if (msg.type === "timer_schedule") {
+        const armed = applyTimerSchedule(msg.timers);
+        if (msg.token) sendJson({ type: "timer_ack", token: msg.token, armed });
+      } else if (msg.type === "state") {
         if (msg.brain_adapter && msg.brain_model && msg.brain_effort) {
           const presets = brainPresets[msg.brain_adapter];
           els.brainAdapter.value = msg.brain_adapter;
@@ -307,6 +312,7 @@ function connectWs() {
 }
 
 async function startMic() {
+  await enableTimerAudio();
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     connectWs();
   } else if (!isAwake) {

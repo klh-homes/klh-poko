@@ -29,6 +29,7 @@ from klh_poko.audio.protocol import (
 from klh_poko.config import LoadedPersona
 from klh_poko.conversation.coordinator import ConversationCoordinator, spoken_words
 from klh_poko.conversation.ledger import CallerRole, TaskLedger, TaskRecord
+from klh_poko.conversation.timers import TIMER_TOOL, DeviceTimers
 from klh_poko.conversation.timing import TimingHistory, TurnTimings
 from klh_poko.home.ha_assist_mcp import (
     GUEST_READONLY_ASSIST_TOOLS,
@@ -155,6 +156,7 @@ class ConversationBridge:
         self._live_session_role: CallerRole | None = None
         self._suppress_provider_audio = False
         self._lifecycle_lock = asyncio.Lock()
+        self.device_timers: DeviceTimers | None = None
         self._local_wake = False
         self._satellite_area: str | None = None
         self._closed = False
@@ -571,7 +573,8 @@ class ConversationBridge:
                 allow_sleep=self._local_wake,
                 home_tools=home_tools if use_assist_mcp_tools else None,
                 include_legacy_home_control=not use_assist_mcp_tools,
-            ),
+            )
+            + ([TIMER_TOOL] if self.device_timers else []),
             enable_context_compression=self._persona.config.live.enable_context_compression,
             enable_session_resumption=self._persona.config.live.enable_session_resumption,
             resumption_handle=resumption_handle,
@@ -732,6 +735,8 @@ class ConversationBridge:
                     route = "consult" if ev.name == "consult_snail" else "delegate"
                     self._timings.decide(turn, route)
                     self._waiting_turn = turn
+                elif ev.name == TIMER_TOOL.name:
+                    self._timings.decide(turn, "timer")
                 elif ev.name == "home_control" or ev.name in self._active_assist_mcp_tools:
                     self._timings.decide(turn, "ha")
                 self._spawn_bg(
@@ -983,7 +988,10 @@ class ConversationBridge:
             ev.name in self._active_assist_mcp_tools
             and canonical_assist_tool_name(ev.name) not in GUEST_READONLY_ASSIST_TOOLS
         )
-        if (advice_only or self._advice_only) and (may_change_home or ev.name == "delegate_task"):
+        changes_timer = ev.name == TIMER_TOOL.name and ev.args.get("action") != "list"
+        if (advice_only or self._advice_only) and (
+            may_change_home or changes_timer or ev.name == "delegate_task"
+        ):
             await self._send_scoped_tool_response(
                 origin_adapter=origin_adapter,
                 call_id=ev.call_id,
@@ -995,12 +1003,22 @@ class ConversationBridge:
             return
         # A resumed Live transport can redeliver an existing function call. Claim its
         # provider ID before yielding to HA or ACP, and let the initial invocation reply.
-        if (may_change_home or ev.name in {"consult_snail", "delegate_task"}) and ev.call_id:
+        if (
+            may_change_home or changes_timer or ev.name in {"consult_snail", "delegate_task"}
+        ) and ev.call_id:
             if ev.call_id in self._dispatched_calls:
                 return
             self._dispatched_calls.add(ev.call_id)
         if ev.name in {"delegate_task", "consult_snail"}:
             await self._handle_delegate_task(ev, origin_adapter=origin_adapter, turn=turn)
+            return
+
+        if ev.name == TIMER_TOOL.name and self.device_timers:
+            result = await self.device_timers.execute(ev.args)
+            self._timings.result(turn)
+            await self._send_scoped_tool_response(
+                origin_adapter=origin_adapter, call_id=ev.call_id, name=ev.name, result=result
+            )
             return
 
         if ev.name == "cancel_task":
