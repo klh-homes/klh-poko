@@ -120,6 +120,7 @@ def test_allowlisted_home_tools_and_role_boundary() -> None:
         "home_control",
         "consult_snail",
         "delegate_task",
+        "dismiss_pending_reports",
         "cancel_task",
         "check_task_status",
     }

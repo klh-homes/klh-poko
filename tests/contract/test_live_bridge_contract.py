@@ -1643,3 +1643,69 @@ def test_local_timer_survives_live_idle_and_reconnect_without_provider_usage(
             assert 0 < restored["timers"][0]["remaining_ms"] < 300_000
             assert not ws.receive_json()["awake"]
             assert live.closed and live.audio_in == []
+
+
+async def test_duplicate_delegate_task_is_deduplicated_and_dismiss_silences_queue(
+    tmp_path: Path,
+) -> None:
+    live = ScriptedFakeLiveAdapter(1)
+    transport = _RecordingTransport()
+    ledger = TaskLedger()
+    brain = AcpBrainManager(
+        launchers={"agy": _FakeAcpLauncher()},
+        workspace_dir=tmp_path,
+        mcp_servers={},
+    )
+    bridge = ConversationBridge(
+        conversation_id="conv-ux",
+        caller_role="owner",
+        persona=load_persona(REPO_PERSONA),
+        ledger=ledger,
+        transport=transport,
+        live_factory=lambda: live,
+        brain_manager=brain,
+        home_executor=_FakeHomeExecutor(),
+    )
+    await bridge.start()
+    try:
+        await bridge.wake()
+        # Two identical delegate_task calls with different call_ids while running -> only 1 job.
+        live.push(ToolCallEvent("dup-1", "delegate_task", {"task": "MODE:SLOW 關閉臥室燈。"}))
+        await _wait_for(
+            lambda: any(
+                r["call_id"] == "dup-1" and r["result"].get("status") == "accepted"
+                for r in live.tool_responses
+            )
+        )
+        live.push(ToolCallEvent("dup-2", "delegate_task", {"task": "MODE:SLOW 關閉臥室燈"}))
+        await _wait_for(lambda: any(r["call_id"] == "dup-2" for r in live.tool_responses))
+        dup_reply = next(r for r in live.tool_responses if r["call_id"] == "dup-2")
+        assert dup_reply["result"]["status"] == "already_accepted"
+        assert dup_reply["result"]["task_id"] == "t-1"
+        assert len(ledger.list_for_conversation("conv-ux")) == 1
+
+        # Queue two completed reports, then call dismiss_pending_reports -> neither speaks again.
+        await bridge.coordinator.cancel_task("t-1")
+        r2 = bridge.coordinator.register_task(
+            task_id="t-2", description="查桌燈", provider_call_id="c2"
+        )
+        r3 = bridge.coordinator.register_task(
+            task_id="t-3", description="查臥室燈", provider_call_id="c3"
+        )
+        await bridge.coordinator.on_task_completed("t-2", "書桌條燈已關閉。")
+        await bridge.coordinator.on_task_completed("t-3", "主臥燈已關閉。")
+        assert r2.delivery_status == "speaking"
+        assert r3.delivery_status == "pending"
+        before_responses = len(live.tool_responses)
+        live.push(ToolCallEvent("stop-reports", "dismiss_pending_reports", {}))
+        await _wait_for(lambda: any(r["call_id"] == "stop-reports" for r in live.tool_responses))
+        dismiss_reply = next(r for r in live.tool_responses if r["call_id"] == "stop-reports")
+        assert dismiss_reply["result"] == {"ok": True, "dismissed_count": 2}
+        assert r2.delivery_status == "suppressed"
+        assert r3.delivery_status == "suppressed"
+        live.push(ModelIdleEvent())
+        await asyncio.sleep(0.05)
+        assert len(live.tool_responses) == before_responses + 1
+        assert live.text_contexts == []
+    finally:
+        await bridge.close()

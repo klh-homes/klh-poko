@@ -356,7 +356,7 @@ async def test_unheard_report_retries_once_and_never_credits_other_playback(empt
 
 @pytest.mark.parametrize(
     "unconfirmed",
-    ["小蝸任務 T dash 11 回報，已完成。", "小蝸任務 T dash 1 回報。", "已交給小蝸任務 t-1。"],
+    ["已交給小蝸處理。", "已經交給小蝸了。", "Handed off to the slow brain."],
 )
 async def test_new_user_utterance_ends_attribution_of_unanswered_report(unconfirmed: str) -> None:
     sink = FakeSink()
@@ -378,7 +378,7 @@ async def test_new_user_utterance_ends_attribution_of_unanswered_report(unconfir
     assert sink.results == ["t-1"]
     assert sink.delivered == ["t-1", "t-1"]
 
-    # An unrelated provider acknowledgement is audio too, but cannot close the report.
+    # An unrelated handoff acknowledgement is audio too, but cannot close the report.
     await coord.set_model_active(True)
     coord.note_output_transcript(unconfirmed)
     sink.output_sample_pos = 960
@@ -387,13 +387,64 @@ async def test_new_user_utterance_ends_attribution_of_unanswered_report(unconfir
     assert record.delivery_status == "speaking"
     assert record.played_samples == 0
     assert record.report_start_sample == 960
-    coord.note_output_transcript("小蝸")
-    coord.note_output_transcript("任務 t1 回報，查詢逾時。")
+    # Natural speech without any task ID prefix settles the report cleanly.
+    coord.note_output_transcript("剛才的查詢逾時了，請稍後再試。")
     sink.output_sample_pos = 1440
     await coord.set_model_active(False, final_sample_pos=1440)
     await coord.handle_playback_ack(stream_epoch=0, played_sample_pos=1440, playback_active=False)
     assert record.delivery_status == "spoken"
     assert record.played_samples == 480
+
+
+async def test_natural_report_interrupted_mid_speech_is_not_replayed() -> None:
+    sink = FakeSink()
+    coord = ConversationCoordinator(conversation_id="c1", caller_role="owner", sink=sink)
+    await coord.wake()
+    record = coord.register_task(task_id="t-5", description="開啟床頭燈")
+    await coord.on_task_completed("t-5", "查到主臥壁燈目前關閉，你指的是主臥壁燈嗎？")
+    assert sink.delivered == ["t-5"]
+
+    await coord.set_model_active(True)
+    coord.note_output_transcript("剛才查到主臥有一盞主臥壁燈目前是關的，你指的是這盞嗎？")
+    sink.output_sample_pos = 4800
+    # User jumps in right as audio finishes playing, before model_active clears.
+    await coord.handle_barge_in(played_sample_pos=4000)
+    assert record.delivery_status == "partially_played"
+    assert record.played_samples == 4000
+
+    # After the user's follow-up turn finishes, t-5 MUST NOT be delivered again.
+    await coord.set_model_active(True)
+    await coord.set_model_active(False, final_sample_pos=5280)
+    await coord.handle_playback_ack(
+        stream_epoch=coord.stream_epoch, played_sample_pos=5280, playback_active=False
+    )
+    assert sink.delivered == ["t-5"]
+
+
+async def test_dismiss_pending_reports_suppresses_queued_and_preserves_running() -> None:
+    sink = FakeSink()
+    coord = ConversationCoordinator(conversation_id="c1", caller_role="owner", sink=sink)
+    await coord.wake()
+    r1 = coord.register_task(task_id="t-1", description="Task 1")
+    r2 = coord.register_task(task_id="t-2", description="Task 2")
+    r3 = coord.register_task(task_id="t-3", description="Task 3 still running")
+    await coord.on_task_completed("t-1", "Done 1")
+    await coord.on_task_completed("t-2", "Done 2")
+    assert r1.delivery_status == "speaking"
+    assert r2.delivery_status == "pending"
+
+    dismissed = await coord.dismiss_pending_reports()
+    assert dismissed == ["t-1", "t-2"]
+    assert r1.delivery_status == "suppressed"
+    assert r2.delivery_status == "suppressed"
+    assert r3.exec_status == "running"
+    assert sink.cancelled_jobs == []
+    assert sink.flushes[-1].reason == "dismiss_reports"
+
+    # Going idle must not announce t-1 or t-2 again.
+    await coord.set_model_active(True)
+    await coord.set_model_active(False, final_sample_pos=480)
+    assert sink.delivered == ["t-1"]
 
 
 async def test_disconnect_flushes_epoch_and_delivery_error_reverts_to_pending() -> None:

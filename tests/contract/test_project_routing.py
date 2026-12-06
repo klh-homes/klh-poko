@@ -191,7 +191,12 @@ async def test_project_affinity_resume_stale_handle_and_no_replay_on_failover(
             fresh.push(ToolCallEvent("repeat-id", "home_control", {"target": "light.room"}))
             await _wait_for(lambda: any(r["call_id"] == "repeat-id" for r in fresh.tool_responses))
             assert len(home.calls) == 1
-            await _wait_for(lambda: any("[Background task t-1" in s for s in fresh.text_contexts))
+            await _wait_for(
+                lambda: any(
+                    "[Background task (MODE:SLOW check status) finished]" in s
+                    for s in fresh.text_contexts
+                )
+            )
             assert len(bridge._ledger.list_for_conversation("room")) == 1
             assert all(
                 r["call_id"] not in {"old-home-id", "old-acp-id"} for r in fresh.tool_responses

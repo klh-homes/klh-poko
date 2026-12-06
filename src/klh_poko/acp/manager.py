@@ -747,7 +747,7 @@ class AcpBrainManager:
             if consult and prompt.lstrip().startswith("/"):
                 # ACP adapters can interpret slash commands locally, including /logout.
                 prompt = f"Consultation question:\n{prompt}"
-            result = await session.prompt(prompt, on_chunk=on_chunk, last_message_only=consult)
+            result = await session.prompt(prompt, on_chunk=on_chunk, last_message_only=True)
             if (
                 follow_ups
                 and result.stop_reason == "end_turn"
