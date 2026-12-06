@@ -35,8 +35,8 @@ impl Session<'_> {
         &mut self,
         socket: &mut WebSocketStream<S>,
         speaker: &mut impl Output,
-        mut mic: mpsc::Receiver<CapturedFrame>,
-        mut acks: watch::Receiver<Ack>,
+        mic: &mut mpsc::Receiver<CapturedFrame>,
+        acks: &mut watch::Receiver<Ack>,
     ) -> Result<()> {
         let mut mode = Mode::Standby;
         let mut buffer = VecDeque::new();
@@ -51,6 +51,7 @@ impl Session<'_> {
             ClientEvent::Hello {
                 satellite_id: self.name,
                 mode: "standby",
+                local_timers: true,
             },
         )
         .await?;
@@ -58,6 +59,11 @@ impl Session<'_> {
             tokio::select! {
                 frame = mic.recv() => {
                     let Some(CapturedFrame { pcm: frame, interrupted }) = frame else { break };
+                    if speaker.ringing() {
+                        signature.clear();
+                        buffer.clear();
+                        continue;
+                    }
                     match mode {
                         Mode::Standby => {
                             if speaker.status().0 {
@@ -127,6 +133,12 @@ impl Session<'_> {
                             }
                         }
                         Message::Text(text) => match serde_json::from_str::<ServerEvent>(&text)? {
+                            ServerEvent::TimerSchedule { token, timers } => {
+                                let armed = speaker.schedule(&timers);
+                                if !token.is_empty() {
+                                    send(socket, ClientEvent::TimerAck { token, armed }).await?;
+                                }
+                            }
                             ServerEvent::WakeSuppressed => {
                                 if mode == Mode::Connecting {
                                     buffer.clear();
@@ -225,10 +237,18 @@ mod tests {
     #[derive(Default)]
     struct TestSpeaker {
         prompts: Vec<PathBuf>,
+        deadlines: Vec<u64>,
         audio: Vec<SpeakerFrame>,
         epochs: Vec<u32>,
     }
     impl Output for TestSpeaker {
+        fn ringing(&self) -> bool {
+            false
+        }
+        fn schedule(&mut self, timers: &[crate::timers::ScheduledTimer]) -> bool {
+            self.deadlines = timers.iter().map(|t| t.remaining_ms).collect();
+            true
+        }
         fn enqueue(&mut self, frame: SpeakerFrame) -> Result<()> {
             self.audio.push(frame);
             Ok(())
@@ -305,8 +325,8 @@ mod tests {
         let (a, b) = duplex(256 * 1024);
         let mut ws = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
         let mut peer = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
-        let (tx, rx) = mpsc::channel(512);
-        let (ack_tx, acks) = watch::channel(Ack::default());
+        let (tx, mut rx) = mpsc::channel(512);
+        let (ack_tx, mut acks) = watch::channel(Ack::default());
         let mut output = TestSpeaker::default();
         let mut session = Session {
             name: "room",
@@ -314,11 +334,21 @@ mod tests {
             threshold: 0.5,
             assets: &dir,
         };
-        let client = session.run(&mut ws, &mut output, rx, acks);
+        let client = session.run(&mut ws, &mut output, &mut rx, &mut acks);
         let server = async {
             assert_eq!(
                 event(&mut peer).await,
-                json!({"type":"hello","satellite_id":"room","mode":"standby"})
+                json!({"type":"hello","satellite_id":"room","mode":"standby","local_timers":true})
+            );
+            reply(
+                &mut peer,
+                json!({"type":"timer_schedule", "token":"armed",
+                                   "timers":[{"id":"kitchen", "remaining_ms":600000}]}),
+            )
+            .await;
+            assert_eq!(
+                event(&mut peer).await,
+                json!({"type":"timer_ack","token":"armed","armed":true})
             );
             let losing_wake = recorded_wake(&mut peer, &tx, &frames, Some(60)).await;
             assert!(losing_wake.get("signature").is_none());
@@ -406,6 +436,7 @@ mod tests {
         .await
         .unwrap();
         result.unwrap();
+        assert_eq!(output.deadlines, vec![600000]);
         assert_eq!(output.epochs, vec![1, 2]);
         assert_eq!(output.audio.len(), 2);
         for (epoch, frame) in output.audio.iter().enumerate() {

@@ -59,6 +59,11 @@ pub enum ClientEvent<'a> {
     Hello {
         satellite_id: &'a str,
         mode: &'static str,
+        local_timers: bool,
+    },
+    TimerAck {
+        token: String,
+        armed: bool,
     },
     WakeDetected {
         confidence: f32,
@@ -78,6 +83,10 @@ pub enum ClientEvent<'a> {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerEvent {
+    TimerSchedule {
+        token: String,
+        timers: Vec<crate::timers::ScheduledTimer>,
+    },
     WakeSuppressed,
     State {
         awake: bool,

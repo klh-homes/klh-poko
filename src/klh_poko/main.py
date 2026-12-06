@@ -40,6 +40,7 @@ from klh_poko.audio.protocol import (
     PlaybackAckMessage,
     RuntimeOverrideMessage,
     SleepRequestMessage,
+    TimerAckMessage,
     WakeDetectedMessage,
     decode_client_audio_frame,
 )
@@ -48,6 +49,7 @@ from klh_poko.conversation.bridge import ConversationBridge
 from klh_poko.conversation.calibration import ArbitrationSettings, CalibrationStore
 from klh_poko.conversation.ledger import CallerRole, TaskLedger
 from klh_poko.conversation.rooms import RoomArbiter
+from klh_poko.conversation.timers import DeviceTimers
 from klh_poko.conversation.timing import TimingHistory, TimingValue
 from klh_poko.home.ha_assist_mcp import (
     HomeAssistantAssistMcpClient,
@@ -241,6 +243,7 @@ def create_app(
     owner_sessions: set[str] = set()
     ledger = TaskLedger()
     timing_history = TimingHistory()
+    connected_timer_devices: set[str] = set()
     calibration = CalibrationStore(cfg.poko_state_dir, cfg.poko_wake_window_ms)
     room_arbiter = RoomArbiter(cfg.poko_wake_window_ms)
     room_arbiter.settings = calibration.load()
@@ -463,6 +466,7 @@ def create_app(
         )
         await bridge.start()
 
+        timer_device: str | None = None
         decision: asyncio.Future[bool] | None = None
         incoming: asyncio.Task[Message] | None = None
         try:
@@ -514,7 +518,34 @@ def create_app(
                         decision = None
                         if hello.mode == "standby":
                             room_arbiter.register(conv_id, hello.satellite_id)
+                        if hello.local_timers:
+                            device = f"{role}:{hello.satellite_id}"
+                            if not hello.satellite_id.strip() or len(hello.satellite_id) > 128:
+                                raise ValueError("Invalid timer device ID")
+                            if timer_device is None:
+                                if device in connected_timer_devices:
+                                    raise ValueError("Timer device already connected")
+                                timer_device = device
+                                connected_timer_devices.add(device)
+                                bridge.device_timers = DeviceTimers(
+                                    cfg.poko_state_dir / "timers.sqlite3", device, ws.send_json
+                                )
+                                if not await bridge.device_timers.restore():
+                                    bridge.device_timers = None
+                                    await ws.send_json(
+                                        {
+                                            "type": "transcript",
+                                            "role": "system",
+                                            "text": "裝置計時器儲存空間不可用。",
+                                            "final": True,
+                                        }
+                                    )
+                            elif device != timer_device:
+                                raise ValueError("Cannot change timer device")
                         await bridge.hello(hello)
+                    elif msg_type == "timer_ack" and bridge.device_timers is not None:
+                        timer_ack = TimerAckMessage.model_validate(payload)
+                        bridge.device_timers.acknowledge(timer_ack.token, timer_ack.armed)
                     elif msg_type == "wake_detected":
                         wake = WakeDetectedMessage.model_validate(payload)
                         if decision is None and not bridge.coordinator.awake:
@@ -560,6 +591,8 @@ def create_app(
                 incoming.cancel()
                 with suppress(asyncio.CancelledError, WebSocketDisconnect):
                     await incoming
+            if timer_device is not None:
+                connected_timer_devices.discard(timer_device)
             await bridge.close()
 
     if web_dir is not None:

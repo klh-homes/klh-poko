@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from itertools import count
 from typing import Literal
 
-type Route = Literal["direct", "search", "ha", "consult", "delegate"]
+type Route = Literal["direct", "search", "ha", "consult", "delegate", "timer"]
 type AcpMode = Literal["fresh", "reused"]
 type TimingValue = int | str | float | None
 

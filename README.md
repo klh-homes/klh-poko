@@ -48,6 +48,14 @@ uv run klh-poko
 
 Open `http://localhost:8765/healthz` and check `live_configured` and `console_mounted`. Then open `http://localhost:8765/`, select **Login** with your owner token (skip login in loopback dev mode), select **Start Mic**, allow microphone access and ask a short question. Use HTTPS when opening the Console from another device. An authenticated Console connection wakes Live immediately. **Sleep** closes Live while keeping the conversation open for the next wake. **Stop Mic** releases the browser audio device.
 
+### 房間倒數計時器
+
+對支援計時的衛星說「煮麵計時十分鐘」，再說「還剩多久」、「再加兩分鐘」或「取消煮麵計時器」。有多個符合的計時器時，Poko 會詢問名稱。每個裝置可有 16 個計時器，每筆最長 24 小時。兩個房間的計時器各自管理。
+
+Poko 把截止時間存入 state volume 的 SQLite，等裝置確認已排好本地鈴聲才回覆成功。預設 30 秒的閒置休眠照常運作；倒數及到點的三聲提示音都在裝置端處理。已排好的衛星可在網路中斷時響鈴；裝置重啟後重新連線會恢復尚未到期的計時器，關機期間錯過的響鈴不會重播。
+
+Web Console 使用目前分頁的音訊輸出。第一次點 **Start Mic** 會啟用播放；停止麥克風後仍可響鈴。請保持分頁開啟、裝置可播放音訊，瀏覽器或作業系統暫停分頁時可能延遲或錯過提示。舊版衛星不會取得本地計時工具。
+
 ### 當場請教小蝸
 
 Poko 直接回答日常問題，透過 Google Search 查即時公開資料，並用 Assist 執行簡單家電指令。若需要替你權衡多個條件，它會把最新問題、偏好與已查得的事實交給小蝸的唯讀諮詢，原來的聲音接著說出建議。你明確要求長時間調查時，Poko 仍會建立背景任務。[分工與驗收](docs/CONSULT.md)
