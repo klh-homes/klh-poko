@@ -391,3 +391,62 @@ async def test_home_result_finishing_after_role_change_stays_out_of_guest_contex
         await room.reply("guest-advice")
         assert private_result not in snail.manager.run_job.await_args.kwargs["prompt"]
         assert private_result not in str(room.live.text_contexts + room.live.tool_responses)
+
+
+async def test_slow_consult_releases_live_call_and_reports_same_job_after_next_request() -> None:
+    snail, ledger = Snail(), TaskLedger()
+    async with awake(snail, ledger) as room:
+        room.live.push(TranscriptDeltaEvent("user", "哪個做法好？", final=True))
+        room.consult("ask", "哪個做法好？")
+        await _wait_for(lambda: len(snail.results) == 1)
+        (record,) = ledger.list_for_conversation("bedroom")
+        room.now = 11.9
+        assert (await room.reply("ask"))["will_continue"]
+        assert not record.consult_deferred
+        room.now = 12
+        await _wait_for(lambda: len(room.live.tool_responses) == 2)
+        notice = room.live.tool_responses[-1]
+        assert notice["result"]["status"] == "continuing_in_background"
+        assert notice["result"]["task_id"] == record.task_id
+        assert not notice["will_continue"] and notice["scheduling"] == "WHEN_IDLE"
+        assert record.consult_deferred and record.provider_call_id is None
+        assert record.exec_status == "running"
+        room.live.push(ModelIdleEvent())
+        room.live.push(TranscriptDeltaEvent("user", "順便關燈。", final=True))
+        room.live.push(
+            ToolCallEvent("off", "home_control", {"domain": "light", "action": "turn_off"})
+        )
+        assert (await room.reply("off"))["result"]["ok"]
+        room.home.execute_home_control.assert_awaited_once()
+        answer = "安靜的環境可以選低風速。"
+        await snail.finish(0, answer)
+        await _wait_for(lambda: record.exec_status == "completed")
+        assert room.live.text_contexts == []
+        room.live.push(ModelIdleEvent())
+        await _wait_for(lambda: len(room.live.text_contexts) == 1)
+        assert answer in room.live.text_contexts[0] and not record.inline_answer
+        await room.play(record, f"{record.report_intros[0]}，{answer}")
+        assert len(room.live.tool_responses) == 3
+        snail.manager.run_job.assert_awaited_once()
+        assert snail.manager.run_job.await_args.kwargs["consult"] is True
+
+
+async def test_deadline_during_another_turn_is_silent_and_stays_cancellable() -> None:
+    snail, ledger = Snail(), TaskLedger()
+    async with awake(snail, ledger) as room:
+        room.live.push(TranscriptDeltaEvent("user", "哪個比較好？", final=True))
+        room.consult("ask", "哪個比較好？")
+        await _wait_for(lambda: len(snail.results) == 1)
+        room.live.push(TranscriptDeltaEvent("user", "還有另外一件事。", final=True))
+        await _wait_for(
+            lambda: any("還有另外一件事" in t.get("text", "") for t in room.transport.texts)
+        )
+        room.now = 12
+        notice = await room.reply("ask")
+        assert notice["scheduling"] == "SILENT" and not notice["will_continue"]
+        (record,) = ledger.list_for_conversation("bedroom")
+        await room.bridge.handle_cancel_task(record.task_id)
+        await snail.finish(0, "已取消的舊建議。")
+        assert record.exec_status == "cancelled" and record.delivery_status == "suppressed"
+        assert len(room.live.tool_responses) == 1 and not room.live.text_contexts
+        snail.manager.run_job.assert_awaited_once()

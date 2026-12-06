@@ -43,6 +43,7 @@ class BrainConfig(BaseModel):
     default_effort: str = "high"
     permission_timeout_seconds: float = 5.0
     max_concurrent_jobs: int = 4
+    consult_inline_wait_seconds: float = Field(default=12.0, gt=0, allow_inf_nan=False)
     codex: CodexBrainConfig = Field(default_factory=CodexBrainConfig)
 
     def defaults_for(self, adapter: Literal["agy", "codex"]) -> tuple[str, str]:

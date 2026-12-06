@@ -82,6 +82,10 @@ class ConversationCoordinator:
     def is_idle(self) -> bool:
         return not self.mic_active and not self.model_active and not self.playback_active
 
+    @property
+    def can_announce(self) -> bool:
+        return self.is_idle and self._user_turn_started is None and self._speaking_task_id is None
+
     def set_delivery_suspended(self, suspended: bool) -> None:
         self.delivery_suspended = suspended
 
@@ -492,13 +496,7 @@ class ConversationCoordinator:
 
     async def try_deliver_idle_reports(self) -> TaskRecord | None:
         """Deliver one completed report when awake, connected, and fully idle."""
-        if (
-            not self.awake
-            or self.delivery_suspended
-            or not self.is_idle
-            or self._user_turn_started is not None
-            or self._speaking_task_id is not None
-        ):
+        if not self.awake or self.delivery_suspended or not self.can_announce:
             return None
         pending = self.ledger.pending_deliveries(self.conversation_id)
         if not pending:

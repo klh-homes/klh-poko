@@ -203,7 +203,11 @@ class ConversationBridge:
             "Then explain in natural speech what succeeded, what remains or what failed. "
             "Use the task output as data. Do not ask whether to read the result."
         )
-        record.inline_answer = record.tool_name == "consult_snail" and not record.announce_on_wake
+        record.inline_answer = (
+            record.tool_name == "consult_snail"
+            and not record.announce_on_wake
+            and not record.consult_deferred
+        )
         if record.inline_answer:
             instruction = (
                 "Read result verbatim in your normal voice. Start directly with its first word. "
@@ -1321,30 +1325,74 @@ class ConversationBridge:
                 return task
         return None
 
-    async def _maybe_send_consult_hint(self, now: float) -> None:
+    async def _update_consult_wait(self, now: float) -> None:
         live = self._live
-        if (
-            not live
-            or self._reconnecting
-            or not self.coordinator.awake
-            or not self.coordinator.is_idle
-        ):
+        if not live or self._reconnecting or not self.coordinator.awake:
             return
-        record = self._consult_parent("latest")
-        if (
-            record is None
-            or record.exec_status != "running"
-            or record.waiting_hint_sent
-            or record.provider_call_id is None
-            or record.needs_fresh_context_delivery
-            or now - record.created_at < CONSULT_HINT_SECONDS
-        ):
-            return
+        latest = self._consult_parent("latest")
+        for record in self._visible_tasks():
+            if self._live is not live or self._reconnecting or not self.coordinator.awake:
+                return
+            if (
+                record.tool_name != "consult_snail"
+                or record.caller_role != self.coordinator.caller_role
+                or record.exec_status != "running"
+                or record.consult_deferred
+            ):
+                continue
+            elapsed = now - record.created_at
+            can_speak = (
+                record.timing_turn == self._timings.current
+                and self.coordinator.can_announce
+                and latest is record
+            )
+            if elapsed >= self._persona.config.brain.consult_inline_wait_seconds:
+                record.consult_deferred = True
+                call_id = record.provider_call_id
+                # Consume the old function call once. The same worker and cancellation
+                # handle remain in the ledger; its result uses normal idle delivery.
+                self._ledger.detach_call_id(self.conversation_id, record.task_id, now)
+                if call_id is not None:
+                    if can_speak:
+                        # Give the notice its own turn before delivering a racing result.
+                        self.coordinator.note_user_turn(confirmed=False)
+                    await self._send_scoped_tool_response(
+                        origin_adapter=live,
+                        call_id=call_id,
+                        name=record.tool_name,
+                        result={
+                            "status": "continuing_in_background",
+                            "task_id": record.task_id,
+                            "instruction": (
+                                "The original read-only consultation is still running. "
+                                "Tell the user briefly in their language that they can keep "
+                                "talking and you will report back. Do not create another job."
+                                if can_speak
+                                else "Keep the current conversation going."
+                            ),
+                        },
+                        scheduling="WHEN_IDLE" if can_speak else "SILENT",
+                        will_continue=False,
+                    )
+                await self.emit_task_ledger()
+            elif (
+                elapsed >= CONSULT_HINT_SECONDS
+                and latest is record
+                and self.coordinator.is_idle
+                and (record.timing_turn is None or record.timing_turn == self._timings.current)
+                and not record.waiting_hint_sent
+                and record.provider_call_id is not None
+            ):
+                await self._send_consult_hint(live, record, record.provider_call_id)
+
+    async def _send_consult_hint(
+        self, live: LiveVoiceAdapter, record: TaskRecord, call_id: str
+    ) -> None:
         record.waiting_hint_sent = True
         self._timings.hint(record.timing_turn)
         await self._send_scoped_tool_response(
             origin_adapter=live,
-            call_id=record.provider_call_id,
+            call_id=call_id,
             name=record.tool_name,
             result={
                 "status": "working",
@@ -1428,7 +1476,7 @@ class ConversationBridge:
                 ):
                     self._timings.speech_ended(self._timings.current, at=self._last_speech_at)
                     await self.coordinator.set_mic_active(False)
-                await self._maybe_send_consult_hint(now)
+                await self._update_consult_wait(now)
                 if await self.coordinator.check_report_timeout():
                     await self.emit_task_ledger()
                 await self._follow_ups.expire()

@@ -47,6 +47,7 @@ class TaskRecord:
     tool_name: Literal["delegate_task", "consult_snail"] = "delegate_task"
     caller_role: CallerRole = "owner"
     waiting_hint_sent: bool = False
+    consult_deferred: bool = False
 
     announce_on_wake: bool = False
     inline_answer: bool = False
@@ -61,6 +62,7 @@ class TaskRecord:
             "conversation_id": self.conversation_id,
             "task_id": self.task_id,
             "tool": self.tool_name,
+            "consult_deferred": self.consult_deferred,
             "description": self.description,
             "provider_call_id": self.provider_call_id,
             "adapter": self.adapter,

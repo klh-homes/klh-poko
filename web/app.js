@@ -94,7 +94,8 @@ function renderTasks(tasks) {
 
     const header = document.createElement("header");
     const title = document.createElement("strong");
-    title.textContent = `#${t.task_id} (${t.exec_status})`;
+    const state = t.consult_deferred && t.exec_status === "running" ? "請教中，稍後回報" : t.exec_status;
+    title.textContent = `#${t.task_id} (${state})`;
     const statusPill = document.createElement("span");
     statusPill.className = "pill";
     statusPill.textContent = String(t.delivery_status ?? "");

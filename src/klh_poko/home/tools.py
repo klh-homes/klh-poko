@@ -101,7 +101,8 @@ def build_live_tool_declarations(
                     name="consult_snail",
                     description=(
                         "Ask 小蝸 for a read-only recommendation during this conversation. "
-                        "Use only when a direct answer needs more reasoning. Supply the latest "
+                        "Use for recommendations that weigh competing preferences or compare "
+                        "options, or when the caller asks for 小蝸's advice. Supply the latest "
                         "question and relevant known facts, constraints and search findings. "
                         "Wait for the answer; only speak a waiting notice if the tool asks. "
                         "For corrections or related follow-ups set continue_task_id to the prior "
