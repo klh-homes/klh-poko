@@ -257,9 +257,6 @@ def create_app(
         auth_header: str | None,
         allow_dev: bool = True,
     ) -> Literal["owner", "satellite"] | None:
-        if allow_dev and cfg.poko_insecure_dev_mode:
-            return "owner"
-
         if session_cookie and session_cookie in owner_sessions:
             return "owner"
 
@@ -271,10 +268,12 @@ def create_app(
             return "owner"
         if _constant_time_eq(bearer, cfg.poko_satellite_token):
             return "satellite"
+        if allow_dev and cfg.poko_insecure_dev_mode:
+            return "owner"
         return None
 
-    def voice_role(credential: Literal["owner", "satellite"]) -> CallerRole:
-        return cfg.poko_satellite_role if credential == "satellite" else "owner"
+    # Until speaker identification ships, every authenticated voice connection has this role.
+    role: CallerRole = "owner"
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
@@ -340,7 +339,7 @@ def create_app(
         if credential is None:
             raise HTTPException(status_code=401, detail="Authentication required")
         return {
-            "caller_role": voice_role(credential),
+            "caller_role": role,
             "persona": loaded_persona.config.model_dump(),
             "enabled_mcp_servers": list(loaded_persona.enabled_mcp_servers().keys()),
             **(
@@ -446,7 +445,6 @@ def create_app(
             await ws.close(code=WS_CLOSE_UNAUTHORIZED, reason="Unauthorized")
             return
 
-        role = voice_role(credential)
         await ws.accept()
         conv_id = f"conv-{uuid.uuid4().hex[:8]}"
         bridge = ConversationBridge(
@@ -550,6 +548,8 @@ def create_app(
                         await bridge.sleep()
                     elif msg_type == "runtime_override":
                         ov = RuntimeOverrideMessage.model_validate(payload)
+                        if credential == "satellite":
+                            ov.simulated_role = None
                         await bridge.apply_runtime_override(ov)
                     else:
                         raise ValueError(f"Unsupported control message type: {msg_type!r}")

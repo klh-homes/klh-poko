@@ -28,11 +28,11 @@ The [Phase 0–4 roadmap](docs/ARCHITECTURE.md#rollout-phases) summarizes each m
 - **Smart Home**:
   - Fast Live voice commands use Home Assistant's native Assist MCP (`/api/mcp/assist`, `home.mode: assist_mcp`) with Owner/Guest role guardrails (legacy REST `home_control` remains available via `home.mode: rest`); full community `ha-mcp` runs behind the ACP slow brain.
 
-### 預約冷氣防霉關機
+### 房間衛星的語音權限
 
-在 HA 將 `script.ac_schedule_shutdown` 暴露給 Assist 後，Poko 可直接處理「三小時後關主臥冷氣」、「查主臥的關機時間」或「取消主臥冷氣預約」。房間衛星預設取得 owner 語音權限；若將伺服器的 `POKO_SATELLITE_ROLE` 設為 `guest`，該衛星套用 guest 的工具限制。到期由 HA 呼叫冷氣 proxy，Poko 可照常休眠。
+聲紋辨識上線前，任何人透過已驗證的衛星說話，都可以用 owner 語音權限操作 HA、請教或交辦小蝸。Poko 需要區分 Kirin 與 Lesley 的個人偏好時，會詢問說話者。登入 Console 管理功能需要獨立的 owner 憑證。[Phase 4 逐句授權規劃](docs/ARCHITECTURE.md#phase-4-speaker-identification)
 
-在 `persona.yaml` 的 `home.satellite_areas` 將實際 `POKO_SATELLITE_ID` 對應到 HA 房間 ID。使用者指定的房間優先。未指定且裝置無房間資料時，HA 可依唯一運作中的冷氣排程；目標不明時 Poko 會詢問房間。
+在 `persona.yaml` 的 `home.satellite_areas` 將 `POKO_SATELLITE_ID` 對應到 HA 房間 ID。說「開燈」時，Poko 可使用衛星所在房間；說「開餐廳的燈」時，以明說的餐廳為準。目標仍不明確時，Poko 會先問。
 
 ## Household memory and HA skills
 
