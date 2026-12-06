@@ -34,6 +34,7 @@ struct Chunk {
 
 #[derive(Default)]
 struct Playback {
+    alarms: crate::timers::Alarms,
     queue: VecDeque<Chunk>,
     // A frame is acknowledged only after the output device's DAC deadline.
     dac: VecDeque<(f64, u64)>,
@@ -78,6 +79,7 @@ impl Playback {
                 self.queue.pop_front();
             }
         }
+        self.alarms.render(out, Instant::now());
         self.ack.active = !self.dac.is_empty();
         (self.ack.active != before.active || self.ack.played / 4800 != before.played / 4800)
             .then_some(self.ack)
@@ -89,6 +91,8 @@ pub trait Output {
     fn flush(&mut self, epoch: u32) -> Result<()>;
     fn status(&self) -> (bool, u64);
     fn farewell(&mut self, path: &Path) -> Result<()>;
+    fn schedule(&mut self, timers: &[crate::timers::ScheduledTimer]) -> bool;
+    fn ringing(&self) -> bool;
 }
 
 pub struct Speakerphone {
@@ -185,7 +189,29 @@ impl Speakerphone {
     }
 }
 
+impl Speakerphone {
+    pub fn reset_connection(&mut self) -> Result<()> {
+        self.output.abort()?;
+        let mut p = self.playback.lock().unwrap();
+        p.flush(0);
+        p.ack = Ack::default();
+        drop(p);
+        self.output.start()?;
+        Ok(())
+    }
+}
+
 impl Output for Speakerphone {
+    fn ringing(&self) -> bool {
+        self.playback.lock().unwrap().alarms.ringing()
+    }
+    fn schedule(&mut self, timers: &[crate::timers::ScheduledTimer]) -> bool {
+        self.playback
+            .lock()
+            .unwrap()
+            .alarms
+            .sync(timers, Instant::now())
+    }
     fn enqueue(&mut self, frame: SpeakerFrame) -> Result<()> {
         let mut p = self.playback.lock().unwrap();
         ensure!(p.queue.len() < 1500, "playback exceeded 30 seconds");

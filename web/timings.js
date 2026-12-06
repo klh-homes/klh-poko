@@ -6,6 +6,7 @@ const login = document.getElementById("loginBtn");
 const role = document.getElementById("rolePill");
 
 const routes = {
+  timer: "裝置計時器",
   direct: "直接回答",
   search: "Google 搜尋",
   ha: "Home Assistant",

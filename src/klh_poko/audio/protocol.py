@@ -157,6 +157,7 @@ def pcm16_rms(pcm: bytes) -> float:
 class HelloMessage(BaseModel):
     type: Literal["hello"] = "hello"
     satellite_id: str = "web-console"
+    local_timers: bool = False
     mode: Literal["raw", "woke", "standby"] = "woke"
 
 
@@ -164,6 +165,12 @@ type BandLevel = Annotated[int, Field(strict=True, ge=0, le=255)]
 type WakeSignature = Annotated[
     list[tuple[BandLevel, BandLevel, BandLevel, BandLevel]], Field(min_length=32, max_length=32)
 ]
+
+
+class TimerAckMessage(BaseModel):
+    type: Literal["timer_ack"]
+    token: str = Field(max_length=32)
+    armed: bool = Field(strict=True)
 
 
 class WakeDetectedMessage(BaseModel):
