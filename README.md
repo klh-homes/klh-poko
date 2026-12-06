@@ -28,6 +28,12 @@ The [Phase 0–4 roadmap](docs/ARCHITECTURE.md#rollout-phases) summarizes each m
 - **Smart Home**:
   - Fast Live voice commands use Home Assistant's native Assist MCP (`/api/mcp/assist`, `home.mode: assist_mcp`) with Owner/Guest role guardrails (legacy REST `home_control` remains available via `home.mode: rest`); full community `ha-mcp` runs behind the ACP slow brain.
 
+### 預約冷氣防霉關機
+
+在 HA 將 `script.ac_schedule_shutdown` 暴露給 Assist 後，Poko 可直接處理「三小時後關主臥冷氣」、「查主臥的關機時間」或「取消主臥冷氣預約」。房間衛星預設取得 owner 語音權限；若將伺服器的 `POKO_SATELLITE_ROLE` 設為 `guest`，該衛星套用 guest 的工具限制。到期由 HA 呼叫冷氣 proxy，Poko 可照常休眠。
+
+在 `persona.yaml` 的 `home.satellite_areas` 將實際 `POKO_SATELLITE_ID` 對應到 HA 房間 ID。使用者指定的房間優先。未指定且裝置無房間資料時，HA 可依唯一運作中的冷氣排程；目標不明時 Poko 會詢問房間。
+
 ## Household memory and HA skills
 
 Set `HINDSIGHT_MCP_URL` to the Streamable HTTP endpoint already scoped to the `shared-poko` bank, and `HINDSIGHT_MCP_TOKEN` to the household bearer. Both settings enable the optional `hindsight` server for 小蝸. Its independent community HA server uses `HA_MCP_URL`, plus `HA_MCP_TOKEN` if that endpoint requires a bearer token. Poko's own Assist tools use `HA_URL` and `HA_TOKEN`.

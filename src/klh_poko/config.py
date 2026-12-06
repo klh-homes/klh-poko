@@ -54,6 +54,7 @@ class BrainConfig(BaseModel):
 class HomeConfig(BaseModel):
     mode: Literal["assist_mcp", "rest"] = "assist_mcp"
     mcp_path: str = "/api/mcp/assist"
+    satellite_areas: dict[str, str] = Field(default_factory=dict)
     allowlisted_domains: list[str] = Field(
         default_factory=lambda: ["light", "switch", "scene", "climate", "media_player"]
     )
@@ -137,6 +138,7 @@ class ServerSettings(BaseSettings):
 
     poko_owner_token: str = ""
     poko_satellite_token: str = ""
+    poko_satellite_role: Literal["owner", "guest"] = "owner"
     poko_insecure_dev_mode: bool = False
     poko_allowed_origins: list[str] = Field(default_factory=list)
     poko_wake_window_ms: int = Field(default=180, ge=0, le=1000)

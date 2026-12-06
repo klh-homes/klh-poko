@@ -61,13 +61,13 @@ A satellite registers with `hello(mode="standby")` and sends `wake_detected` on 
 
 Every audio connection carries `caller_role` (`owner` | `guest`):
 - Authenticated Web Console (`POKO_OWNER_TOKEN` → HttpOnly Cookie) runs as `owner`.
-- Shared-room satellites authenticate as `guest`. Their role permits delegation to 小蝸 by default and limits fast HA tools to the guest allowlist. Set `permissions.guest_can_delegate: false` to disable guest task tools. The server enforces these permissions independently of the speaker match.
+- Satellites authenticate using their own bearer token. The server grants the `owner` voice role by default. Set `POKO_SATELLITE_ROLE=guest` to apply the guest HA allowlist. Console management retains its separate owner credential. Set `permissions.guest_can_delegate: false` to disable guest task tools. The server enforces these permissions independently of the speaker match.
 
 ### Phase 4 speaker identification
 
 Phase 4 is complete only after the installed Raspberry Pi 5 and conference speakerphone can identify Kirin and Lesley and return **unknown** for an unrecognized or uncertain voice. The proposed implementation uses a pretrained sherpa-onnx speaker embedding model on the Pi. Each person enrolls with several short phrases. On each spoken command, the satellite compares the utterance to the enrolled voices. A short, overlapping or ambiguous sample can return unknown. The next speaker in the conversation gets a fresh decision.
 
-For room acceptance, record correct matches, wrong-person matches and unknown results at the usual speaking distance. Include a visitor, a speaker change during a conversation, TV dialogue and a recording of an enrolled speaker. Review the results before deciding which actions, if any, can use a voice match for authorization. A match alone leaves the satellite's guest permissions in place.
+For room acceptance, record correct matches, wrong-person matches and unknown results at the usual speaking distance. Include a visitor, a speaker change during a conversation, TV dialogue and a recording of an enrolled speaker. Review the results before deciding which actions, if any, can use a voice match for authorization. A match alone leaves the satellite's configured voice permissions in place.
 
 ## Rollout Phases
 

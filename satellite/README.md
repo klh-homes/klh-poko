@@ -12,7 +12,7 @@ Download the satellite's `compose.yaml` from the [matching server release](https
 | --- | --- |
 | `POKO_WS_URL` | The server endpoint, for example `wss://poko.klh.homes/ws/audio` |
 | `POKO_SATELLITE_ID` | A stable device name, for example `living-room` |
-| `POKO_SATELLITE_TOKEN` | The server's satellite bearer token. The server grants the guest role, which can delegate tasks to 小蝸 by default. |
+| `POKO_SATELLITE_TOKEN` | The server's satellite bearer token. The server grants owner voice permissions by default. Set `POKO_SATELLITE_ROLE=guest` on the server for shared guest access. Console management requires its own owner credential. |
 | `POKO_SATELLITE_VERSION` | The exact release tag, for example `v0.1.0` |
 | `POKO_WAKE_MODEL` | Optional ONNX wake classifier, relative to the satellite asset directory or an absolute mounted path. Defaults to `hey_jarvis_v0.1.onnx`. |
 | `AUDIO_GID` | Numeric group owning the audio device, e.g. from `stat -c %g /dev/snd/controlC0` |

@@ -184,6 +184,26 @@ def test_ws_origin_validation_blocks_cross_origin_cookie_and_allows_same_origin(
         assert initial["caller_role"] == "owner"
 
 
+@pytest.mark.parametrize("role", ["owner", "guest"])
+def test_satellite_voice_role_and_console_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    monkeypatch.setenv("POKO_SATELLITE_ROLE", role)
+    headers = {"Authorization": "Bearer sat-secret"}
+    with _make_client(tmp_path) as client:
+        with client.websocket_connect("/ws/audio", headers=headers) as ws:
+            assert ws.receive_json()["caller_role"] == role
+        with client.websocket_connect(
+            "/ws/audio", headers={"Authorization": "Bearer owner-secret"}
+        ) as ws:
+            assert ws.receive_json()["caller_role"] == "owner"
+        status = client.get("/api/status", headers=headers).json()
+        assert status["caller_role"] == role
+        assert "gemini_project_usage" not in status
+        assert client.get("/api/turn-timings", headers=headers).status_code == 403
+        assert client.post("/api/login", json={"token": "sat-secret"}).status_code == 401
+
+
 def test_ws_audio_header_auth_and_barge_in_flush(tmp_path: Path) -> None:
     client = _make_client(tmp_path)
 
@@ -193,7 +213,7 @@ def test_ws_audio_header_auth_and_barge_in_flush(tmp_path: Path) -> None:
     ) as ws:
         initial = ws.receive_json()
         assert initial["type"] == "state"
-        assert initial["caller_role"] == "guest"
+        assert initial["caller_role"] == "owner"
         ledger_init = ws.receive_json()
         assert ledger_init["type"] == "task_ledger"
 
