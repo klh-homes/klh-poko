@@ -39,6 +39,7 @@ let ws = null;
 let audioCtx = null;
 let workletNode = null;
 let mediaStream = null;
+let micStarting = false;
 let streamEpoch = 0;
 let outSeq = 0;
 let captureSamplePos = 0;
@@ -201,24 +202,44 @@ function floatToInt16(float32) {
 }
 
 function connectWs() {
+  const prev = ws;
+  ws = null;
+  if (prev && prev.readyState <= WebSocket.OPEN) {
+    prev.close(1000, "reconnecting");
+  }
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  ws = new WebSocket(`${proto}//${location.host}/ws/audio`);
-  ws.binaryType = "arraybuffer";
+  const socket = new WebSocket(`${proto}//${location.host}/ws/audio`);
+  socket.binaryType = "arraybuffer";
+  ws = socket;
 
-  ws.onopen = () => {
+  socket.onopen = () => {
+    if (socket !== ws) return;
+    streamEpoch = 0;
+    outSeq = 0;
+    captureSamplePos = 0;
+    playedSamplePos = 0;
+    captureCarry = new Int16Array(0);
+    flushStartMs = null;
+    if (workletNode) {
+      workletNode.port.postMessage({ type: "flush", streamEpoch: 0, playedSamplePos: 0 });
+    }
     els.connDot.classList.add("connected");
     els.wakeBtn.disabled = false;
     els.sleepBtn.disabled = false;
     els.interruptBtn.disabled = false;
+    els.simRole.disabled = false;
     logLine("system", "WebSocket connected");
     const id = timerDevice();
     sendJson({ type: "hello", satellite_id: id ?? "web-console", mode: "woke", local_timers: Boolean(id) });
   };
 
-  ws.onclose = async (ev) => {
+  socket.onclose = async (ev) => {
+    if (socket !== ws) return;
+    ws = null;
     els.connDot.classList.remove("connected");
     els.brainAdapter.disabled = els.brainModel.disabled = els.brainEffort.disabled = true;
     els.liveThinking.disabled = true;
+    els.simRole.disabled = true;
     isAwake = false;
     els.wakeBtn.disabled = true;
     els.sleepBtn.disabled = true;
@@ -228,18 +249,22 @@ function connectWs() {
     } else if (ev.code === 1006) {
       // Uvicorn maps pre-accept WS closes to HTTP 403 (browser sees 1006); verify via /api/status.
       try {
-        const probe = await fetch("/api/status");
+        const probe = await fetch("/api/status", { cache: "no-store" });
+        if (ws !== null) return;
         els.rolePill.textContent = probe.status === 401 ? "unauthorized" : "disconnected";
       } catch {
+        if (ws !== null) return;
         els.rolePill.textContent = "disconnected";
       }
     } else {
       els.rolePill.textContent = "disconnected";
     }
-    logLine("system", `WebSocket closed (${ev.code})`);
+    const detail = ev.reason ? `: ${ev.reason}` : "";
+    logLine("system", `WebSocket closed (${ev.code}${detail})`);
   };
 
-  ws.onmessage = (ev) => {
+  socket.onmessage = (ev) => {
+    if (socket !== ws) return;
     if (typeof ev.data === "string") {
       const msg = JSON.parse(ev.data);
       if (msg.type === "timer_schedule") {
@@ -262,6 +287,8 @@ function connectWs() {
         els.wakeBtn.disabled = isAwake;
         els.sleepBtn.disabled = !isAwake;
         els.rolePill.textContent = msg.caller_role;
+        els.simRole.value = msg.caller_role;
+        els.simRole.disabled = false;
         els.mEpoch.textContent = String(msg.stream_epoch);
         els.mPlayed.textContent = String(msg.played_sample_pos);
         els.mState.textContent = msg.awake
@@ -312,64 +339,73 @@ function connectWs() {
 }
 
 async function startMic() {
-  await enableTimerAudio();
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
-    connectWs();
-  } else if (!isAwake) {
-    sendJson({ type: "wake_detected", confidence: 1.0 });
-  }
-  // 24kHz matches server playback natively; worklet downsamples capture -> 16kHz.
-  audioCtx = new AudioContext({ sampleRate: 24000 });
-  await audioCtx.audioWorklet.addModule("/static/worklet.js");
-  mediaStream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      channelCount: 1,
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-    },
-  });
-  const src = audioCtx.createMediaStreamSource(mediaStream);
-  workletNode = new AudioWorkletNode(audioCtx, "poko-audio-processor", {
-    processorOptions: {
-      streamEpoch,
-      playedSamplePos,
-    },
-  });
-  workletNode.port.onmessage = (ev) => {
-    if (ev.data.type === "flush_rendered") {
-      if (flushStartMs !== null) {
-        els.mFlush.textContent = (performance.now() - flushStartMs).toFixed(1);
-        flushStartMs = null;
+  if (micStarting) return;
+  micStarting = true;
+  try {
+    await enableTimerAudio();
+    if (!ws || ws.readyState >= WebSocket.CLOSING) {
+      connectWs();
+    } else if (ws.readyState === WebSocket.OPEN && !isAwake) {
+      sendJson({ type: "wake_detected", confidence: 1.0 });
+    }
+    // 24kHz matches server playback natively; worklet downsamples capture -> 16kHz.
+    audioCtx = new AudioContext({ sampleRate: 24000 });
+    await audioCtx.audioWorklet.addModule("/static/worklet.js");
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+    const src = audioCtx.createMediaStreamSource(mediaStream);
+    workletNode = new AudioWorkletNode(audioCtx, "poko-audio-processor", {
+      processorOptions: {
+        streamEpoch,
+        playedSamplePos,
+      },
+    });
+    workletNode.port.onmessage = (ev) => {
+      if (ev.data.type === "flush_rendered") {
+        if (flushStartMs !== null) {
+          els.mFlush.textContent = (performance.now() - flushStartMs).toFixed(1);
+          flushStartMs = null;
+        }
+        return;
       }
-      return;
-    }
-    if (ev.data.type === "playback_ack") {
-      playedSamplePos = ev.data.playedSamplePos;
-      els.mPlayed.textContent = String(playedSamplePos);
-      sendJson({
-        type: "playback_ack",
-        stream_epoch: ev.data.streamEpoch,
-        played_sample_pos: ev.data.playedSamplePos,
-        playback_active: ev.data.playbackActive,
-      });
-      return;
-    }
-    if (ev.data.type !== "capture" || !ws || ws.readyState !== WebSocket.OPEN) return;
-    const incoming = floatToInt16(ev.data.samples);
-    const merged = new Int16Array(captureCarry.length + incoming.length);
-    merged.set(captureCarry);
-    merged.set(incoming, captureCarry.length);
-    let offset = 0;
-    while (offset + 320 <= merged.length) {
-      ws.send(encodeClientFrame(merged.subarray(offset, offset + 320)));
-      offset += 320;
-    }
-    captureCarry = merged.slice(offset);
-  };
-  src.connect(workletNode);
-  workletNode.connect(audioCtx.destination);
-  els.toggleMicBtn.textContent = "Stop Mic";
+      if (ev.data.type === "playback_ack") {
+        playedSamplePos = ev.data.playedSamplePos;
+        els.mPlayed.textContent = String(playedSamplePos);
+        sendJson({
+          type: "playback_ack",
+          stream_epoch: ev.data.streamEpoch,
+          played_sample_pos: ev.data.playedSamplePos,
+          playback_active: ev.data.playbackActive,
+        });
+        return;
+      }
+      if (ev.data.type !== "capture" || !ws || ws.readyState !== WebSocket.OPEN) return;
+      const incoming = floatToInt16(ev.data.samples);
+      const merged = new Int16Array(captureCarry.length + incoming.length);
+      merged.set(captureCarry);
+      merged.set(incoming, captureCarry.length);
+      let offset = 0;
+      while (offset + 320 <= merged.length) {
+        ws.send(encodeClientFrame(merged.subarray(offset, offset + 320)));
+        offset += 320;
+      }
+      captureCarry = merged.slice(offset);
+    };
+    src.connect(workletNode);
+    workletNode.connect(audioCtx.destination);
+    els.toggleMicBtn.textContent = "Stop Mic";
+  } catch (err) {
+    await stopMic();
+    throw err;
+  } finally {
+    micStarting = false;
+  }
 }
 
 async function stopMic() {
@@ -450,6 +486,11 @@ els.loginForm.onsubmit = async (ev) => {
 };
 
 if (view === "voice") {
+  window.addEventListener("pagehide", () => {
+    if (ws && ws.readyState <= WebSocket.OPEN) {
+      ws.close(1000, "pagehide");
+    }
+  });
   connectWs();
 } else {
   for (const el of document.querySelectorAll("[data-voice]")) el.hidden = true;
