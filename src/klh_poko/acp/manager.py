@@ -25,6 +25,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from klh_poko import __version__
@@ -41,6 +42,7 @@ class SpawnSpec:
     command: list[str]
     env: dict[str, str]
     cwd: Path
+    scratch: TemporaryDirectory[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +76,16 @@ class AcpLauncher(ABC):
         workspace_dir: Path,
         mcp_servers: dict[str, McpServerEntry],
     ) -> SpawnSpec: ...
+
+    def build_consult_spawn_spec(self, *, workspace_dir: Path) -> SpawnSpec:
+        """Opt in only when the launcher can enforce facts-only consult execution."""
+        raise RuntimeError(
+            f"Read-only consultation unavailable for ACP adapter '{self.adapter_id}'"
+        )
+
+    async def verify_consult_session(self, session: AcpSession) -> None:
+        """Check any adapter-specific guarantees that require a live session."""
+        return None
 
     @abstractmethod
     def translate_mcp_servers(
@@ -167,6 +179,8 @@ class AcpSession:
         self._next_id = 1
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._chunks: list[str] = []
+        self._message_start = 0
+        self._message_id: str | None = None
         self._permission_denials: list[str] = []
         self._stderr_tail: deque[str] = deque(maxlen=STDERR_RING_LINES)
         self._on_chunk: Callable[[str], None] | None = None
@@ -174,6 +188,7 @@ class AcpSession:
         self._stderr_task: asyncio.Task[None] | None = None
         self._terminal_error: Exception | None = None
         self._cancelled = False
+        self._scratch: TemporaryDirectory[str] | None = None
 
         self.session_id: str | None = None
         self.config_options: list[AcpConfigOption] = []
@@ -229,6 +244,7 @@ class AcpSession:
             process=proc,
             permission_timeout_seconds=permission_timeout_seconds,
         )
+        session._scratch = spec.scratch
         session._reader_task = asyncio.create_task(session._read_loop())
         if proc.stderr is not None:
             session._stderr_task = asyncio.create_task(session._drain_stderr())
@@ -355,6 +371,7 @@ class AcpSession:
         self,
         text: str,
         *,
+        last_message_only: bool = False,
         on_chunk: Callable[[str], None] | None = None,
     ) -> AcpSessionResult:
         if self.session_id is None:
@@ -367,6 +384,8 @@ class AcpSession:
                 effective_effort=self.effective_effort,
             )
         self._chunks.clear()
+        self._message_start = 0
+        self._message_id = None
         self._permission_denials.clear()
         self._on_chunk = on_chunk
         try:
@@ -382,7 +401,9 @@ class AcpSession:
 
         stop_reason = resp.get("stopReason") if isinstance(resp, dict) else None
         return AcpSessionResult(
-            text="".join(self._chunks).strip(),
+            text="".join(
+                self._chunks[self._message_start :] if last_message_only else self._chunks
+            ).strip(),
             stop_reason=str(stop_reason) if stop_reason is not None else None,
             effective_model=self.effective_model,
             effective_effort=self.effective_effort,
@@ -444,6 +465,9 @@ class AcpSession:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+        if self._scratch is not None:
+            self._scratch.cleanup()
+            self._scratch = None
 
     async def _write_json(self, payload: dict[str, Any]) -> None:
         line = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
@@ -533,6 +557,10 @@ class AcpSession:
                     if isinstance(content, dict) and content.get("type") == "text":
                         text = str(content.get("text", ""))
                         if text:
+                            message_id = update.get("messageId")
+                            if isinstance(message_id, str) and message_id != self._message_id:
+                                self._message_start = len(self._chunks)
+                                self._message_id = message_id
                             self._chunks.append(text)
                             if self._on_chunk is not None:
                                 self._on_chunk(text)
@@ -568,10 +596,13 @@ class AcpSession:
             )
 
 
+type SessionSettings = tuple[str, str | None, str | None, bool]
+
+
 @dataclass(slots=True)
 class IdleSession:
     job_id: str
-    settings: tuple[str, str | None, str | None]
+    settings: SessionSettings
     session: AcpSession
     expires_at: float
 
@@ -584,9 +615,7 @@ class FollowUpSessions:
         self._idle: IdleSession | None = None
         self._closed = False
 
-    def take(
-        self, parent_id: str | None, settings: tuple[str, str | None, str | None]
-    ) -> AcpSession | None:
+    def take(self, parent_id: str | None, settings: SessionSettings) -> AcpSession | None:
         idle = self._idle
         if (
             idle is None
@@ -600,7 +629,7 @@ class FollowUpSessions:
         return idle.session
 
     def park(
-        self, job_id: str, settings: tuple[str, str | None, str | None], session: AcpSession
+        self, job_id: str, settings: SessionSettings, session: AcpSession
     ) -> AcpSession | None:
         """Transfer ownership, returning any displaced process to the caller for cleanup."""
         if self._closed or not session.reusable:
@@ -658,6 +687,8 @@ class AcpBrainManager:
         effort: str | None = None,
         follow_ups: FollowUpSessions | None = None,
         parent_job_id: str | None = None,
+        consult: bool = False,
+        on_session_ready: Callable[[bool], None] | None = None,
         on_chunk: Callable[[str], None] | None = None,
     ) -> AcpSessionResult:
         launcher = self._launchers.get(adapter)
@@ -666,29 +697,42 @@ class AcpBrainManager:
 
         # Reserve job_id BEFORE spawning so cancel_job() racing spawn() is never missed.
         self._reserved_jobs.add(job_id)
-        settings = (adapter, model, effort)
+        settings = (adapter, model, effort, consult)
         session = follow_ups.take(parent_job_id, settings) if follow_ups else None
+        reused = session is not None
         try:
             if session is None:
-                spec = launcher.build_spawn_spec(
-                    workspace_dir=self._workspace_dir, mcp_servers=self._mcp_servers
-                )
-                session = await AcpSession.spawn(
-                    spec,
-                    permission_timeout_seconds=self._permission_timeout_seconds,
-                    max_line_bytes=self._max_line_bytes,
-                )
+                if consult:
+                    spec = launcher.build_consult_spawn_spec(workspace_dir=self._workspace_dir)
+                    servers: list[dict[str, Any]] = []
+                else:
+                    spec = launcher.build_spawn_spec(
+                        workspace_dir=self._workspace_dir, mcp_servers=self._mcp_servers
+                    )
+                    servers = launcher.translate_mcp_servers(self._mcp_servers)
+                try:
+                    session = await AcpSession.spawn(
+                        spec,
+                        permission_timeout_seconds=self._permission_timeout_seconds,
+                        max_line_bytes=self._max_line_bytes,
+                    )
+                except BaseException:
+                    if spec.scratch is not None:
+                        spec.scratch.cleanup()
+                    raise
                 if job_id in self._pre_cancelled_jobs:
                     return AcpSessionResult(text="", stop_reason="cancelled")
                 self._active_sessions[job_id] = session
-                if (self._workspace_dir / "AGENTS.md").is_file():
+                if not consult and (self._workspace_dir / "AGENTS.md").is_file():
                     prompt = f"Follow workspace AGENTS.md and its applicable skills.\n\n{prompt}"
                 await session.initialize_and_open(
-                    cwd=self._workspace_dir,
-                    mcp_servers=launcher.translate_mcp_servers(self._mcp_servers),
+                    cwd=spec.cwd,
+                    mcp_servers=servers,
                     model=model,
                     effort=effort,
                 )
+                if consult:
+                    await launcher.verify_consult_session(session)
             else:
                 self._active_sessions[job_id] = session
             if job_id in self._pre_cancelled_jobs:
@@ -698,7 +742,12 @@ class AcpBrainManager:
                     effective_model=session.effective_model,
                     effective_effort=session.effective_effort,
                 )
-            result = await session.prompt(prompt, on_chunk=on_chunk)
+            if on_session_ready is not None:
+                on_session_ready(reused)
+            if consult and prompt.lstrip().startswith("/"):
+                # ACP adapters can interpret slash commands locally, including /logout.
+                prompt = f"Consultation question:\n{prompt}"
+            result = await session.prompt(prompt, on_chunk=on_chunk, last_message_only=consult)
             if (
                 follow_ups
                 and result.stop_reason == "end_turn"

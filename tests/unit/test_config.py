@@ -116,7 +116,13 @@ def test_allowlisted_home_tools_and_role_boundary() -> None:
     assert not is_entity_allowed("lock.front_door", config=persona.config, caller_role="owner")
 
     owner_tools = {t.name: t for t in build_live_tool_declarations(allow_delegation=True)}
-    assert set(owner_tools) == {"home_control", "delegate_task", "cancel_task", "check_task_status"}
+    assert set(owner_tools) == {
+        "home_control",
+        "consult_snail",
+        "delegate_task",
+        "cancel_task",
+        "check_task_status",
+    }
     assert owner_tools["delegate_task"].non_blocking is True
     assert owner_tools["home_control"].non_blocking is False
 

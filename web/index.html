@@ -15,6 +15,7 @@
     </div>
     <div class="top-actions">
       <a class="btn" id="voiceLink" href="/" hidden>開啟語音 Console</a>
+      <a class="btn" href="/?timings">語音延遲</a>
       <a class="btn" id="usageLink" href="/?usage">Gemini 用量</a>
       <a class="btn" id="modeLink" href="/?calibration">選房校準</a>
       <button id="loginBtn" class="btn secondary">Login</button>
@@ -137,6 +138,18 @@
         </table>
         <p class="muted">單位為 token。實際用量來自 Gemini 回傳的統計；缺少統計的已結束回合列入估計，等待統計的回合列入預留。</p>
       </div>
+    </section>
+  </main>
+
+  <main id="timings" class="calibration" hidden>
+    <section class="panel">
+      <div class="section-heading">
+        <h1>語音回合延遲</h1>
+        <button id="refreshTimings" class="btn secondary" hidden>重新整理</button>
+      </div>
+      <p id="timingStatus" role="status">讀取中…</p>
+      <p id="timingNote" class="muted" hidden>講完時間依伺服器偵測的語音結束估算。播放回報（ACK）計時至伺服器收到用戶端播放進度，包含回傳延遲。缺少回報時只量到伺服器送出音訊。</p>
+      <div id="timingRows" class="task-list"></div>
     </section>
   </main>
 

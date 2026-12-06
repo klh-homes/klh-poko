@@ -48,6 +48,7 @@ from klh_poko.conversation.bridge import ConversationBridge
 from klh_poko.conversation.calibration import ArbitrationSettings, CalibrationStore
 from klh_poko.conversation.ledger import CallerRole, TaskLedger
 from klh_poko.conversation.rooms import RoomArbiter
+from klh_poko.conversation.timing import TimingHistory, TimingValue
 from klh_poko.home.ha_assist_mcp import (
     HomeAssistantAssistMcpClient,
     HomeAssistMcpExecutor,
@@ -239,6 +240,7 @@ def create_app(
     app = FastAPI(title="klh-poko", version=__version__, lifespan=lifespan)
     owner_sessions: set[str] = set()
     ledger = TaskLedger()
+    timing_history = TimingHistory()
     calibration = CalibrationStore(cfg.poko_state_dir, cfg.poko_wake_window_ms)
     room_arbiter = RoomArbiter(cfg.poko_wake_window_ms)
     room_arbiter.settings = calibration.load()
@@ -363,6 +365,14 @@ def create_app(
             ):
                 raise HTTPException(status_code=403, detail="Same-origin owner request required")
 
+    @app.get("/api/turn-timings")
+    async def turn_timings(
+        request: Request, response: Response
+    ) -> dict[str, list[dict[str, TimingValue]]]:
+        require_console_owner(request)
+        response.headers["Cache-Control"] = "no-store"
+        return {"recent": timing_history.snapshot()}
+
     @app.get("/api/gemini-usage")
     async def gemini_usage(request: Request, response: Response) -> dict[str, Any]:
         require_console_owner(request)
@@ -437,6 +447,7 @@ def create_app(
             caller_role=role,
             persona=loaded_persona,
             ledger=ledger,
+            timing_history=timing_history,
             transport=_WsClientTransport(ws),
             live_factory=effective_live_factory,
             project_route=(

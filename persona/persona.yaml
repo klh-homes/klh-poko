@@ -22,6 +22,7 @@ brain:
   default_effort: high
   permission_timeout_seconds: 5.0
   max_concurrent_jobs: 4
+  consult_inline_wait_seconds: 12
 
   codex:
     default_model: gpt-6.1-terra

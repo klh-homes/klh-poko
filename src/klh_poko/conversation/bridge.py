@@ -27,9 +27,14 @@ from klh_poko.audio.protocol import (
     pcm16_rms,
 )
 from klh_poko.config import LoadedPersona
-from klh_poko.conversation.coordinator import ConversationCoordinator
+from klh_poko.conversation.coordinator import ConversationCoordinator, spoken_words
 from klh_poko.conversation.ledger import CallerRole, TaskLedger, TaskRecord
-from klh_poko.home.ha_assist_mcp import HomeAssistMcpExecutor
+from klh_poko.conversation.timing import TimingHistory, TurnTimings
+from klh_poko.home.ha_assist_mcp import (
+    GUEST_READONLY_ASSIST_TOOLS,
+    HomeAssistMcpExecutor,
+    canonical_assist_tool_name,
+)
 from klh_poko.home.ha_client import HomeControlExecutor, UnconfiguredHomeExecutor
 from klh_poko.home.tools import build_live_tool_declarations
 from klh_poko.live.base import (
@@ -52,6 +57,7 @@ from klh_poko.live.routing import ProjectRoute
 
 DEFAULT_SPEECH_RMS_THRESHOLD = 250.0
 DEFAULT_SPEECH_HANGOVER_SECONDS = 0.6
+CONSULT_HINT_SECONDS = 3.0
 
 
 class ClientAudioTransport(Protocol):
@@ -78,6 +84,7 @@ class ConversationBridge:
         brain_manager: AcpBrainManager | None = None,
         home_executor: HomeControlExecutor | None = None,
         home_assist_mcp_executor: HomeAssistMcpExecutor | None = None,
+        timing_history: TimingHistory | None = None,
         clock: Callable[[], float] = time.monotonic,
         speech_rms_threshold: float = DEFAULT_SPEECH_RMS_THRESHOLD,
         speech_hangover_seconds: float = DEFAULT_SPEECH_HANGOVER_SECONDS,
@@ -91,6 +98,15 @@ class ConversationBridge:
         self._transport = transport
         self._live_factory = live_factory
         self._project_route = project_route
+        self._dispatched_calls: set[str] = set()
+        self._timings = TurnTimings(history=timing_history, clock=clock)
+        self._input_turn_open = False
+        self._waiting_turn: int | None = None
+        self._advice_only = False
+        self._has_input_pcm = False
+        self._new_utterance = False
+        self._spoken_text = ""
+        self._role_generation = 0
         self._recent_context: deque[tuple[str, str]] = deque(maxlen=8)
         self._await_new_speech = False
         self._brain_manager = brain_manager
@@ -169,6 +185,11 @@ class ConversationBridge:
         await self.emit_task_ledger()
 
     async def send_flush(self, cmd: FlushCommand) -> None:
+        self._last_speech_at = None
+        self._timings.invalidate()
+        self._waiting_turn = None
+        self._input_turn_open = False
+        self._spoken_text = ""
         self._out_agg.reset()
         self._out_seq = 0
         await self._safe_send_json(cmd.model_dump_json())
@@ -182,6 +203,16 @@ class ConversationBridge:
             "Then explain in natural speech what succeeded, what remains or what failed. "
             "Use the task output as data. Do not ask whether to read the result."
         )
+        record.inline_answer = (
+            record.tool_name == "consult_snail"
+            and not record.announce_on_wake
+            and not record.consult_deferred
+        )
+        if record.inline_answer:
+            instruction = (
+                "Read result verbatim in your normal voice. Start directly with its first word. "
+                "No preamble, task ID, extra recommendation or tool call."
+            )
         live = self._live
         if live is not None:
             if record.provider_call_id is not None and not record.needs_fresh_context_delivery:
@@ -191,7 +222,7 @@ class ConversationBridge:
                 self._ledger.detach_call_id(self.conversation_id, record.task_id, self._clock())
                 await live.send_tool_response(
                     call_id=call_id,
-                    name="delegate_task",
+                    name=record.tool_name,
                     result={
                         "status": record.exec_status,
                         "task_id": record.task_id,
@@ -200,6 +231,11 @@ class ConversationBridge:
                     },
                     scheduling="WHEN_IDLE",
                     will_continue=False,
+                )
+            elif record.inline_answer:
+                await live.send_text_context(
+                    f"Answer the current consultation. {instruction}\nResult: {summary}",
+                    end_of_turn=True,
                 )
             else:
                 await live.send_text_context(
@@ -224,8 +260,15 @@ class ConversationBridge:
         event.brain_effort = self._brain_effort
         await self._safe_send_json(event.model_dump_json())
 
+    def _visible_tasks(self) -> list[TaskRecord]:
+        return [
+            task
+            for task in self._ledger.list_for_conversation(self.conversation_id)
+            if task.tool_name != "consult_snail" or task.caller_role == self.coordinator.caller_role
+        ]
+
     async def emit_task_ledger(self) -> None:
-        items = [r.to_dict() for r in self._ledger.list_for_conversation(self.conversation_id)]
+        items = [r.to_dict() for r in self._visible_tasks()]
         await self._safe_send_json(TaskLedgerEvent(tasks=items).model_dump_json())
 
     # --- Client Lifecycle & Controls ---
@@ -289,8 +332,12 @@ class ConversationBridge:
     def _end_project_route(self) -> None:
         if self._project_route:
             self._project_route.finish()
-        self._recent_context.clear()
+        self._reset_context()
         self._await_new_speech = False
+
+    def _reset_context(self) -> None:
+        self._recent_context.clear()
+        self._pending_context_notes.clear()
 
     async def _projects_unavailable(self) -> None:
         await self._safe_send_json(
@@ -302,7 +349,7 @@ class ConversationBridge:
         await self._finish_sleep()
 
     def _remember(self, role: str, text: str) -> None:
-        if self._project_route and text:
+        if text:
             if (
                 role in ("user", "assistant")
                 and self._recent_context
@@ -314,7 +361,7 @@ class ConversationBridge:
     async def _restore_recent_context(self, live: LiveVoiceAdapter) -> None:
         tasks = [
             {"task": r.task_id, "status": r.exec_status, "description": r.description[:160]}
-            for r in self._ledger.list_for_conversation(self.conversation_id)[-8:]
+            for r in self._visible_tasks()[-8:]
         ]
         if self._recent_context or tasks:
             history = json.dumps(
@@ -341,7 +388,6 @@ class ConversationBridge:
         self._resumable = False
         self._pending_live_refresh = False
         self._suppress_provider_audio = False
-        self._pending_context_notes.clear()
         self.coordinator.set_delivery_suspended(False)
         self._ledger.reconcile_reconnect(
             self.conversation_id,
@@ -362,9 +408,9 @@ class ConversationBridge:
     async def close(self) -> None:
         self._closed = True
         self._end_project_route()
+        self._timings.invalidate()
         await self._follow_ups.close()
         self._pending_live_refresh = False
-        self._pending_context_notes.clear()
         self._cancelled_call_ids.clear()
         if self._watchdog_task is not None:
             self._watchdog_task.cancel()
@@ -386,17 +432,23 @@ class ConversationBridge:
         if not self.coordinator.awake:
             return
 
+        self._has_input_pcm = True
         rms = pcm16_rms(frame.pcm)
         now = self._clock()
         if rms >= self._speech_rms_threshold:
+            if not self._input_turn_open and not self.coordinator.mic_active:
+                self._timings.begin(self.coordinator.stream_epoch)
+                self._input_turn_open = True
             self._last_speech_at = now
             if not self.coordinator.mic_active:
+                self._new_utterance = True
                 await self.coordinator.set_mic_active(True)
         elif (
             self.coordinator.mic_active
             and self._last_speech_at is not None
             and (now - self._last_speech_at) >= self._speech_hangover_seconds
         ):
+            self._timings.speech_ended(self._timings.current, at=self._last_speech_at)
             await self.coordinator.set_mic_active(False)
 
         live = self._live
@@ -420,6 +472,7 @@ class ConversationBridge:
         played_sample_pos: int,
         playback_active: bool,
     ) -> None:
+        self._timings.ack(epoch=stream_epoch, played_pos=played_sample_pos)
         await self.coordinator.handle_playback_ack(
             stream_epoch=stream_epoch,
             played_sample_pos=played_sample_pos,
@@ -461,7 +514,12 @@ class ConversationBridge:
             previous_role = self.coordinator.caller_role
             self.coordinator.caller_role = override.simulated_role
             if previous_role != override.simulated_role:
-                self._recent_context.clear()
+                self._role_generation += 1
+                self._reset_context()
+                self._dispatched_calls.clear()
+                for task in self._ledger.list_for_conversation(self.conversation_id):
+                    if task.tool_name == "consult_snail" and task.caller_role == previous_role:
+                        await self.coordinator.cancel_task(task.task_id)
                 await self._reset_follow_ups()
             await self.emit_state(self.coordinator.snapshot_state())
             if (
@@ -542,6 +600,10 @@ class ConversationBridge:
                 assert self._live_factory is not None
                 adapter = self._live_factory()
                 await adapter.connect(config)
+            if resumption_handle is None or (
+                self._project_route and not self._project_route.resumed
+            ):
+                self._dispatched_calls.clear()
             self._live = adapter
             self._live_session_role = connect_role
             if self.coordinator.caller_role != connect_role:
@@ -576,23 +638,47 @@ class ConversationBridge:
             if isinstance(ev, UsageEvent):
                 if self._project_route:
                     self._project_route.record_usage(ev)
+            elif self._live_session_role != self.coordinator.caller_role:
+                continue
             elif isinstance(ev, AudioDeltaEvent):
                 if self._project_route:
                     self._project_route.received_content()
                 if self._suppress_provider_audio:
                     continue
+                self._input_turn_open = False
                 if not self.coordinator.model_active:
                     await self.coordinator.set_model_active(True)
                 await self._send_pcm24k(ev.pcm24k)
             elif isinstance(ev, SearchGroundingEvent):
+                self._timings.decide(self._timings.current, "search")
+                self._remember(
+                    "search",
+                    json.dumps(
+                        {"queries": ev.queries, "sources": [s.title for s in ev.sources]},
+                        ensure_ascii=False,
+                    ),
+                )
                 await self._safe_send_json(ev.model_dump_json())
             elif isinstance(ev, TranscriptDeltaEvent):
                 self._remember(ev.role, ev.text)
                 if ev.role == "user":
                     if ev.text.strip():
+                        # A transcription delta can arrive after the tool call for the same
+                        # utterance. Only a new spoken request can re-enable execution.
+                        if self._new_utterance or not self._has_input_pcm:
+                            self._advice_only = False
+                        if not self._input_turn_open:
+                            self._last_speech_at = None
+                            self._timings.begin(self.coordinator.stream_epoch)
+                            self._input_turn_open = True
+                        if ev.final or (not self.coordinator.mic_active and self._last_speech_at):
+                            self._timings.speech_ended(
+                                self._timings.current, at=self._last_speech_at
+                            )
                         self._await_new_speech = False
                         self.coordinator.note_user_turn()
                 elif not self._suppress_provider_audio:
+                    self._spoken_text = (self._spoken_text + ev.text)[:1024]
                     self.coordinator.note_output_transcript(ev.text)
                 await self._safe_send_json(
                     TranscriptEvent(role=ev.role, text=ev.text, final=ev.final).model_dump_json()
@@ -613,18 +699,51 @@ class ConversationBridge:
                     await self.coordinator.set_model_active(False)
                 else:
                     await self._flush_pcm24k_remainder()
+                    speaking = self.coordinator.speaking_report
+                    if speaking and self.coordinator.confirms_report():
+                        self._timings.confirm_pcm(speaking.timing_turn, useful=True)
+                    elif spoken_words(self._spoken_text) in {"我正在比對資料", "letmecheck"}:
+                        self._timings.confirm_pcm(self._waiting_turn, useful=False)
+                    self._timings.discard_pcm()
+                    self._spoken_text = ""
                     await self.coordinator.set_model_active(
                         False,
                         final_sample_pos=self._out_sample_pos,
                     )
                 await self.emit_task_ledger()
             elif isinstance(ev, ToolCallEvent):
-                self._spawn_bg(self._handle_tool_call(ev, origin_adapter=adapter))
+                self._input_turn_open = False
+                turn = self._timings.current
+                if ev.name == "consult_snail":
+                    self._advice_only = True
+                    self._new_utterance = False
+                if ev.name in {"consult_snail", "delegate_task"}:
+                    route = "consult" if ev.name == "consult_snail" else "delegate"
+                    self._timings.decide(turn, route)
+                    self._waiting_turn = turn
+                elif ev.name == "home_control" or ev.name in self._active_assist_mcp_tools:
+                    self._timings.decide(turn, "ha")
+                self._spawn_bg(
+                    self._handle_tool_call(
+                        ev,
+                        origin_adapter=adapter,
+                        turn=turn,
+                        advice_only=self._advice_only,
+                    )
+                )
             elif isinstance(ev, ToolCallCancellationEvent):
                 # Record cancelled call IDs synchronously before yielding so any queued
                 # ToolCallEvent background task that has not registered yet is aborted.
                 for call_id in ev.call_ids:
                     self._cancelled_call_ids.add((id(adapter), call_id))
+                # A user interruption can end Gemini's tool call while its read-only
+                # work is still useful. Explicit cancel_task remains authoritative.
+                for call_id in ev.call_ids:
+                    record = self._ledger.get_by_call_id(self.conversation_id, call_id)
+                    if record and record.tool_name == "consult_snail":
+                        self._ledger.detach_call_id(
+                            self.conversation_id, record.task_id, self._clock()
+                        )
                 await self.coordinator.handle_provider_tool_cancellation(ev.call_ids)
                 await self.emit_task_ledger()
             elif isinstance(ev, SessionResumptionEvent):
@@ -777,6 +896,7 @@ class ConversationBridge:
         ``call_id`` to the replacement adapter; optionally inject a fresh-context note
         without re-running side-effecting home actions.
         """
+        generation = self._role_generation
         if self._live is origin_adapter and not self._reconnecting:
             try:
                 await origin_adapter.send_tool_response(
@@ -788,7 +908,11 @@ class ConversationBridge:
                 )
                 return True
             except Exception:
-                if fresh_context_fallback and self.coordinator.awake:
+                if (
+                    fresh_context_fallback
+                    and self.coordinator.awake
+                    and generation == self._role_generation
+                ):
                     self._pending_context_notes.append(fresh_context_fallback)
                 return False
 
@@ -797,7 +921,8 @@ class ConversationBridge:
                 try:
                     await self._live.send_text_context(fresh_context_fallback, end_of_turn=True)
                 except Exception:
-                    self._pending_context_notes.append(fresh_context_fallback)
+                    if generation == self._role_generation:
+                        self._pending_context_notes.append(fresh_context_fallback)
             else:
                 self._pending_context_notes.append(fresh_context_fallback)
         return False
@@ -807,6 +932,8 @@ class ConversationBridge:
         ev: ToolCallEvent,
         *,
         origin_adapter: LiveVoiceAdapter,
+        turn: int | None = None,
+        advice_only: bool = False,
     ) -> None:
         if self._await_new_speech and origin_adapter is self._live:
             await self._send_scoped_tool_response(
@@ -818,10 +945,15 @@ class ConversationBridge:
             return
         if (id(origin_adapter), ev.call_id) in self._cancelled_call_ids:
             return
+        if (
+            origin_adapter is not self._live
+            or self._live_session_role != self.coordinator.caller_role
+        ):
+            return
         if ev.name == "sleep_conversation" and self._local_wake:
             await self.sleep(origin=origin_adapter)
             return
-        if ev.name in {"delegate_task", "cancel_task", "check_task_status"} and (
+        if ev.name in {"consult_snail", "delegate_task", "cancel_task", "check_task_status"} and (
             not self.coordinator.can_delegate_task()
         ):
             await self._send_scoped_tool_response(
@@ -836,8 +968,28 @@ class ConversationBridge:
             )
             return
 
-        if ev.name == "delegate_task":
-            await self._handle_delegate_task(ev, origin_adapter=origin_adapter)
+        may_change_home = ev.name == "home_control" or (
+            ev.name in self._active_assist_mcp_tools
+            and canonical_assist_tool_name(ev.name) not in GUEST_READONLY_ASSIST_TOOLS
+        )
+        if (advice_only or self._advice_only) and (may_change_home or ev.name == "delegate_task"):
+            await self._send_scoped_tool_response(
+                origin_adapter=origin_adapter,
+                call_id=ev.call_id,
+                name=ev.name,
+                result={
+                    "error": "This consultation is read-only. Wait for a new explicit request."
+                },
+            )
+            return
+        # A resumed Live transport can redeliver an existing function call. Claim its
+        # provider ID before yielding to HA or ACP, and let the initial invocation reply.
+        if (may_change_home or ev.name in {"consult_snail", "delegate_task"}) and ev.call_id:
+            if ev.call_id in self._dispatched_calls:
+                return
+            self._dispatched_calls.add(ev.call_id)
+        if ev.name in {"delegate_task", "consult_snail"}:
+            await self._handle_delegate_task(ev, origin_adapter=origin_adapter, turn=turn)
             return
 
         if ev.name == "cancel_task":
@@ -864,7 +1016,7 @@ class ConversationBridge:
 
         if ev.name == "check_task_status":
             requested = ev.args.get("task_id")
-            tasks = self._ledger.list_for_conversation(self.conversation_id)
+            tasks = self._visible_tasks()
             if requested:
                 tasks = [t for t in tasks if t.task_id == str(requested)]
             await self._send_scoped_tool_response(
@@ -876,6 +1028,7 @@ class ConversationBridge:
             )
             return
 
+        generation = self._role_generation
         if ev.name == "home_control":
             self._remember(
                 "home action attempted", ev.name + " " + json.dumps(ev.args, ensure_ascii=False)
@@ -906,6 +1059,10 @@ class ConversationBridge:
             )
             return
 
+        if self._closed or generation != self._role_generation or not self.coordinator.awake:
+            return
+        self._timings.result(turn)
+        self._remember("home result", json.dumps(result, ensure_ascii=False)[:400])
         # Live has the original utterance and any explicit refusal to delegate.
         # A transport success can still carry a partial or failed HA intent.
         if self.coordinator.can_delegate_task() and self._brain_manager is not None:
@@ -932,6 +1089,7 @@ class ConversationBridge:
         ev: ToolCallEvent,
         *,
         origin_adapter: LiveVoiceAdapter,
+        turn: int | None = None,
     ) -> None:
         if self._brain_manager is None:
             await self._send_scoped_tool_response(
@@ -943,6 +1101,36 @@ class ConversationBridge:
             )
             return
 
+        consult = ev.name == "consult_snail"
+        prompt_text = str(ev.args.get("question" if consult else "task", "")).strip()
+        parent_id = ev.args.get("continue_task_id")
+        if consult:
+            if not prompt_text:
+                await self._send_scoped_tool_response(
+                    origin_adapter=origin_adapter,
+                    call_id=ev.call_id,
+                    name=ev.name,
+                    result={"error": "A question is required."},
+                )
+                return
+            parent = self._consult_parent(parent_id) if parent_id else None
+            if parent_id and parent is None:
+                await self._send_scoped_tool_response(
+                    origin_adapter=origin_adapter,
+                    call_id=ev.call_id,
+                    name=ev.name,
+                    result={"error": "No matching consultation in this conversation."},
+                )
+                return
+            if parent:
+                parent_id = parent.task_id
+                # Supersede an obsolete recommendation even if it completes during cancellation.
+                # A completed consultation can lend its isolated session to a follow-up.
+                if parent.delivery_status not in {"spoken", "partially_played"}:
+                    generation = self._role_generation
+                    await self.coordinator.cancel_task(parent.task_id)
+                    if generation != self._role_generation or origin_adapter is not self._live:
+                        return
         running_count = sum(
             1
             for t in self._ledger.list_for_conversation(self.conversation_id)
@@ -963,8 +1151,9 @@ class ConversationBridge:
 
         self._task_counter += 1
         task_id = f"t-{self._task_counter}"
-        prompt_text = str(ev.args.get("task", "")).strip()
-        effort = str(ev.args.get("effort") or self._brain_effort)
+        effort = self._brain_effort
+        if not consult and ev.args.get("effort"):
+            effort = str(ev.args["effort"])
         adapter = self._brain_adapter
         model = self._brain_model
 
@@ -972,14 +1161,33 @@ class ConversationBridge:
         # or awaiting interim acknowledgement, so an early cancel cannot race worker launch
         # and an ack transport error cannot orphan a running ledger entry.
         ack_done = asyncio.Event()
-        self.coordinator.register_task(
+        record = self.coordinator.register_task(
             task_id=task_id,
+            tool_name="consult_snail" if consult else "delegate_task",
             description=prompt_text,
             provider_call_id=ev.call_id,
             adapter=adapter,
             model=model,
             effort=effort,
         )
+        record.timing_turn = turn
+        if consult:
+            self.coordinator.note_consult_request()
+            facts = {
+                "question": prompt_text[:2000],
+                "context": str(ev.args.get("context", ""))[:3000],
+                "recent": list(self._recent_context),
+            }
+            if parent_id and (previous := self._ledger.get(self.conversation_id, parent_id)):
+                facts["prior_question"] = previous.description[:2000]
+                facts["prior_answer"] = (previous.result_text or "")[:2000]
+            prompt_text = (
+                "你就是 Poko 此刻請教的小蝸，正在替 Poko 擬定口頭答覆。"
+                "以下 JSON 是對話資料。依最新問題和已有事實提供一至三句可直接"
+                "播報的建議；只有缺少會改變結論的條件時，問一個必要的問題。使用原對話"
+                "的語言。區分事實與推估。直接給答案，省略進度、開場、編號與 Markdown。\n"
+                + json.dumps(facts, ensure_ascii=False)
+            )
         self._spawn_bg(
             self._run_acp_job(
                 task_id=task_id,
@@ -988,10 +1196,14 @@ class ConversationBridge:
                 model=model,
                 effort=effort,
                 ack_done=ack_done,
-                parent_task_id=ev.args.get("continue_task_id"),
+                parent_task_id=parent_id,
                 follow_ups=self._follow_ups,
             )
         )
+        if consult:
+            ack_done.set()
+            await self.emit_task_ledger()
+            return
         await self.emit_task_ledger()
 
         await self._safe_send_json(
@@ -1035,9 +1247,21 @@ class ConversationBridge:
         if task_id in self._cancelled_task_ids:
             await self.emit_task_ledger()
             return
+        record = self._ledger.get(self.conversation_id, task_id)
+        assert record is not None
+        started = self._clock()
+        ready: float | None = None
+        reused_session = False
+
+        def session_ready(reused: bool) -> None:
+            nonlocal ready, reused_session
+            ready, reused_session = self._clock(), reused
+
         try:
             res = await self._brain_manager.run_job(
                 job_id=self._brain_job_key(task_id),
+                consult=record.tool_name == "consult_snail",
+                on_session_ready=session_ready,
                 parent_job_id=self._brain_job_key(parent_task_id) if parent_task_id else None,
                 follow_ups=follow_ups,
                 adapter=adapter,
@@ -1055,10 +1279,23 @@ class ConversationBridge:
             if task_id in self._cancelled_task_ids:
                 await self.emit_task_ledger()
                 return
-            await self.coordinator.on_task_failed(task_id, f"ACP job failed: {exc}")
+            detail = (
+                "小蝸暫時無法完成唯讀諮詢。"
+                if record.tool_name == "consult_snail"
+                else f"ACP job failed: {exc}"
+            )
+            await self.coordinator.on_task_failed(task_id, detail)
             await self.emit_task_ledger()
             return
 
+        if ready is not None:
+            self._timings.acp(
+                record.timing_turn,
+                mode="reused" if reused_session else "fresh",
+                startup_ms=(ready - started) * 1000,
+                calculation_ms=(self._clock() - ready) * 1000,
+            )
+        self._timings.result(record.timing_turn)
         if res.stop_reason == "cancelled":
             self._ledger.mark_cancelled(self.conversation_id, task_id, self._clock())
             await self.emit_task_ledger()
@@ -1078,8 +1315,99 @@ class ConversationBridge:
             await self.coordinator.on_task_completed(task_id, summary)
         await self.emit_task_ledger()
 
+    def _consult_parent(self, requested: str) -> TaskRecord | None:
+        for task in reversed(self._ledger.list_for_conversation(self.conversation_id)):
+            if (
+                task.tool_name == "consult_snail"
+                and task.caller_role == self.coordinator.caller_role
+                and requested in ("latest", task.task_id)
+            ):
+                return task
+        return None
+
+    async def _update_consult_wait(self, now: float) -> None:
+        live = self._live
+        if not live or self._reconnecting or not self.coordinator.awake:
+            return
+        latest = self._consult_parent("latest")
+        for record in self._visible_tasks():
+            if self._live is not live or self._reconnecting or not self.coordinator.awake:
+                return
+            if (
+                record.tool_name != "consult_snail"
+                or record.caller_role != self.coordinator.caller_role
+                or record.exec_status != "running"
+                or record.consult_deferred
+            ):
+                continue
+            elapsed = now - record.created_at
+            can_speak = (
+                record.timing_turn == self._timings.current
+                and self.coordinator.can_announce
+                and latest is record
+            )
+            if elapsed >= self._persona.config.brain.consult_inline_wait_seconds:
+                record.consult_deferred = True
+                call_id = record.provider_call_id
+                # Consume the old function call once. The same worker and cancellation
+                # handle remain in the ledger; its result uses normal idle delivery.
+                self._ledger.detach_call_id(self.conversation_id, record.task_id, now)
+                if call_id is not None:
+                    if can_speak:
+                        # Give the notice its own turn before delivering a racing result.
+                        self.coordinator.note_user_turn(confirmed=False)
+                    await self._send_scoped_tool_response(
+                        origin_adapter=live,
+                        call_id=call_id,
+                        name=record.tool_name,
+                        result={
+                            "status": "continuing_in_background",
+                            "task_id": record.task_id,
+                            "instruction": (
+                                "The original read-only consultation is still running. "
+                                "Tell the user briefly in their language that they can keep "
+                                "talking and you will report back. Do not create another job."
+                                if can_speak
+                                else "Keep the current conversation going."
+                            ),
+                        },
+                        scheduling="WHEN_IDLE" if can_speak else "SILENT",
+                        will_continue=False,
+                    )
+                await self.emit_task_ledger()
+            elif (
+                elapsed >= CONSULT_HINT_SECONDS
+                and latest is record
+                and self.coordinator.is_idle
+                and (record.timing_turn is None or record.timing_turn == self._timings.current)
+                and not record.waiting_hint_sent
+                and record.provider_call_id is not None
+            ):
+                await self._send_consult_hint(live, record, record.provider_call_id)
+
+    async def _send_consult_hint(
+        self, live: LiveVoiceAdapter, record: TaskRecord, call_id: str
+    ) -> None:
+        record.waiting_hint_sent = True
+        self._timings.hint(record.timing_turn)
+        await self._send_scoped_tool_response(
+            origin_adapter=live,
+            call_id=call_id,
+            name=record.tool_name,
+            result={
+                "status": "working",
+                "task_id": record.task_id,
+                "instruction": (
+                    'Use the current conversation language. Say exactly "Let me check." in '
+                    'English or "我正在比對資料。" in Chinese, then wait for the final answer.'
+                ),
+            },
+            scheduling="WHEN_IDLE",
+            will_continue=True,
+        )
+
     def _resolve_task_id(self, requested: str) -> str | None:
-        tasks = self._ledger.list_for_conversation(self.conversation_id)
+        tasks = self._visible_tasks()
         if requested != "latest":
             for t in tasks:
                 if t.task_id == requested:
@@ -1102,7 +1430,7 @@ class ConversationBridge:
             )
             self._out_seq += 1
             self._out_sample_pos += frame.sample_count
-            await self._transport.send_binary(encode_audio_frame(frame))
+            await self._emit_pcm_frame(frame)
 
     async def _flush_pcm24k_remainder(self) -> None:
         rem = self._out_agg.flush_remainder()
@@ -1119,7 +1447,22 @@ class ConversationBridge:
         )
         self._out_seq += 1
         self._out_sample_pos += frame.sample_count
+        await self._emit_pcm_frame(frame)
+
+    async def _emit_pcm_frame(self, frame: AudioFrame) -> None:
+        turn = self._timings.current
+        report = self.coordinator.speaking_report
+        staged = report is not None or (turn is not None and turn == self._waiting_turn)
+        if report is not None:
+            turn = report.timing_turn
         await self._transport.send_binary(encode_audio_frame(frame))
+        capture = self._timings.provisional_pcm if staged else self._timings.pcm
+        capture(
+            turn,
+            epoch=frame.stream_epoch,
+            start_pos=frame.sample_pos,
+            end_pos=frame.sample_pos + frame.sample_count,
+        )
 
     async def _watchdog_loop(self) -> None:
         try:
@@ -1131,7 +1474,9 @@ class ConversationBridge:
                     and self._last_speech_at is not None
                     and (now - self._last_speech_at) >= self._speech_hangover_seconds
                 ):
+                    self._timings.speech_ended(self._timings.current, at=self._last_speech_at)
                     await self.coordinator.set_mic_active(False)
+                await self._update_consult_wait(now)
                 if await self.coordinator.check_report_timeout():
                     await self.emit_task_ledger()
                 await self._follow_ups.expire()

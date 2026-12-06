@@ -284,6 +284,19 @@ def test_ws_audio_rejects_malformed_control_messages_with_protocol_error(
         assert exc_info.value.code == WS_CLOSE_PROTOCOL_ERROR
 
 
+def test_turn_timings_requires_authenticated_owner_even_in_dev_mode(tmp_path: Path) -> None:
+    client = _make_client(tmp_path, host="127.0.0.1", insecure_dev_mode=True)
+    path = "/api/turn-timings"
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers={"Authorization": "Bearer sat-secret"}).status_code == 403
+    response = client.get(path, headers={"Authorization": "Bearer owner-secret"})
+    assert response.status_code == 200
+    assert response.json() == {"recent": []}
+    assert response.headers["cache-control"] == "no-store"
+    assert client.post("/api/login", json={"token": "owner-secret"}).is_success
+    assert client.get(path).is_success
+
+
 def test_calibration_requires_an_authenticated_owner_and_same_origin(tmp_path: Path) -> None:
     api = "/api/room-arbitration"
     for dev in (False, True):
