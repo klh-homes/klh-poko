@@ -2,7 +2,7 @@
 
 **Poko** is the live voice assistant for `klh-homes`. Talk to it through the Web Console, or say **Hey Jarvis** to the v0.1.0 room satellite. The custom **Hey Poko** wake word is planned for Phase 3B.
 
-Poko handles the live conversation. 小蝸 runs background tasks through the Agent Client Protocol (ACP). Kirin and Lesley share the Owner login. Poko uses a name when the speaker identifies themselves.
+Poko handles the live conversation. 小蝸 gives Poko advice during the conversation and runs explicitly delegated work through the Agent Client Protocol (ACP). Kirin and Lesley share the Owner login. Poko uses a name when the speaker identifies themselves.
 
 Poko answers general questions directly, uses Google Search for current public facts and tries HA Assist for simple device requests. When Assist cannot complete an owner's goal, Poko passes the goal, attempted operations and their results to 小蝸. 小蝸 checks uncertain side effects before acting. Ask for progress to hear the current task status, or ask a related follow-up to continue the earlier task.
 
@@ -19,8 +19,8 @@ The [Phase 0–4 roadmap](docs/ARCHITECTURE.md#rollout-phases) summarizes each m
   - Dynamically discovers ACP `configOptions` after `session/new` (sets `model`, re-reads choices, sets `thought_level` / `reasoning_effort`, verifies effective value).
 - **Persona & Workspace (`persona/`)**:
   - The release image packages `persona.yaml`, `SOUL.md`, `AGENTS.md`, `mcp.json`, and `skills/` in `/persona`. Local Compose mounts the checkout's persona directory read-only.
-  - Edit **`persona/SOUL.md` for Poko**. It guides the Live conversation, tool selection, and when Poko calls `delegate_task`.
-  - Edit **`persona/AGENTS.md` for 小蝸**. It guides how the ACP worker uses skills and MCP tools to complete an assigned task and return its result to Poko.
+  - Edit **`persona/SOUL.md` for Poko**. It guides the Live conversation, including when Poko uses `consult_snail` for advice or `delegate_task` for background work.
+  - Edit **`persona/AGENTS.md` for 小蝸**. Background ACP sessions load these instructions to use skills and MCP tools. Inline consultations run in a private workspace and receive the question, facts and recent context from Poko.
   - Single persistent state volume (`POKO_STATE_DIR`, `/state` in Docker) housing isolated writable CLI homes (`agy-home/`, `codex-home/`) and the materialized `workspace/` view.
 - **Audio & Web Console**:
   - Unified `/ws/audio` LAN WebSocket carrying 20ms PCM frames (`16kHz` in / `24kHz` out) with `stream_epoch`, `seq`, `sample_pos`, and playback ACK.
@@ -32,7 +32,7 @@ The [Phase 0–4 roadmap](docs/ARCHITECTURE.md#rollout-phases) summarizes each m
 
 Set `HINDSIGHT_MCP_URL` to the Streamable HTTP endpoint already scoped to the `shared-poko` bank, and `HINDSIGHT_MCP_TOKEN` to the household bearer. Both settings enable the optional `hindsight` server for 小蝸. Its independent community HA server uses `HA_MCP_URL`, plus `HA_MCP_TOKEN` if that endpoint requires a bearer token. Poko's own Assist tools use `HA_URL` and `HA_TOKEN`.
 
-The persona ships `skills/poko-family-memory/SKILL.md`. The server release image also includes the HA best-practices skill. For a local development image, mount the complete skill directory, including its references, read-only at `/persona/skills/home-assistant-best-practices` before startup. Both adapters use the generated workspace and receive the same enabled MCP servers in ACP `session/new`. ACP children create private files and run with dedicated, owner-accessible HOME directories.
+The persona ships `skills/poko-family-memory/SKILL.md`. The server release image also includes the HA best-practices skill. For a local development image, mount the complete skill directory, including its references, read-only at `/persona/skills/home-assistant-best-practices` before startup. For background jobs, both adapters use the generated workspace and receive the same enabled MCP servers in ACP `session/new`. ACP children create private files and run with dedicated, owner-accessible HOME directories.
 
 ## Quickstart (Local Dev)
 
@@ -47,6 +47,12 @@ uv run klh-poko
 ```
 
 Open `http://localhost:8765/healthz` and check `live_configured` and `console_mounted`. Then open `http://localhost:8765/`, select **Login** with your owner token (skip login in loopback dev mode), select **Start Mic**, allow microphone access and ask a short question. Use HTTPS when opening the Console from another device. An authenticated Console connection wakes Live immediately. **Sleep** closes Live while keeping the conversation open for the next wake. **Stop Mic** releases the browser audio device.
+
+### 當場請教小蝸
+
+Poko 直接回答日常問題，透過 Google Search 查即時公開資料，並用 Assist 執行簡單家電指令。若需要替你權衡多個條件，它會把最新問題、偏好與已查得的事實交給小蝸的唯讀諮詢，原來的聲音接著說出建議。你明確要求長時間調查時，Poko 仍會建立背景任務。[分工與驗收](docs/CONSULT.md)
+
+以 owner 開啟 `/?timings` 可以查看最近 32 輪的延遲。這個頁面可在麥克風關閉時使用。播放 ACK 記錄的是伺服器收到客戶端播放進度的時間，只有伺服器送出音訊的紀錄時會另外標示。
 
 ### Gemini project usage
 

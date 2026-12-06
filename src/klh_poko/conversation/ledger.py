@@ -44,6 +44,14 @@ class TaskRecord:
     updated_at: float = 0.0
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    tool_name: Literal["delegate_task", "consult_snail"] = "delegate_task"
+    caller_role: CallerRole = "owner"
+    waiting_hint_sent: bool = False
+
+    announce_on_wake: bool = False
+    inline_answer: bool = False
+    timing_turn: int | None = None
+
     @property
     def report_intros(self) -> tuple[str, str]:
         return report_intros_for(self.task_id.removeprefix("t-"))
@@ -52,6 +60,7 @@ class TaskRecord:
         return {
             "conversation_id": self.conversation_id,
             "task_id": self.task_id,
+            "tool": self.tool_name,
             "description": self.description,
             "provider_call_id": self.provider_call_id,
             "adapter": self.adapter,

@@ -138,6 +138,13 @@ class FakeAcpAgent:
         blocks = params.get("prompt") or []
         text = "".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict))
 
+        if "MODE:MESSAGES" in text:
+            self._emit_chunk("I will check. ", message_id="progress")
+            self._emit_chunk("Try ", message_id="answer")
+            self._emit_chunk("26 degrees.", message_id="answer")
+            _emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            return
+
         if "MODE:CRASH" in text:
             sys.exit(42)
 
@@ -203,7 +210,7 @@ class FakeAcpAgent:
         _emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
 
     @staticmethod
-    def _emit_chunk(text: str) -> None:
+    def _emit_chunk(text: str, *, message_id: str | None = None) -> None:
         _emit(
             {
                 "jsonrpc": "2.0",
@@ -212,6 +219,7 @@ class FakeAcpAgent:
                     "sessionId": "sess-fake-1",
                     "update": {
                         "sessionUpdate": "agent_message_chunk",
+                        **({"messageId": message_id} if message_id else {}),
                         "content": {"type": "text", "text": text},
                     },
                 },

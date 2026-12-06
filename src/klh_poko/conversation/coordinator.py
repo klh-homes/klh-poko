@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Awaitable, Callable
-from typing import Protocol
+from typing import Literal, Protocol
 
 from klh_poko.audio.protocol import FlushCommand, StateEvent
 from klh_poko.conversation.ledger import CallerRole, TaskLedger, TaskRecord, report_intros_for
@@ -38,7 +38,7 @@ _SPOKEN_DIGITS = str.maketrans(
 _TRANSCRIPT_CHARACTERS = str.maketrans("蜗务报零〇一二兩三四五六七八九", "蝸務報001223456789")
 
 
-def _spoken_words(text: str) -> str:
+def spoken_words(text: str) -> str:
     return "".join(ch for ch in text.casefold() if ch.isalnum()).translate(_TRANSCRIPT_CHARACTERS)
 
 
@@ -129,6 +129,7 @@ class ConversationCoordinator:
         self.last_activity_at = self._clock()
         retained = self.ledger.retained_deliveries(self.conversation_id)
         for record in retained:
+            record.announce_on_wake = True
             record.delivery_status = "pending"
             record.needs_fresh_context_delivery = True
             record.report_retried = False
@@ -147,6 +148,9 @@ class ConversationCoordinator:
         self.mic_active = False
         self.model_active = False
         self.playback_active = False
+        for record in self.ledger.list_for_conversation(self.conversation_id):
+            if record.exec_status == "running":
+                record.announce_on_wake = True
         for record in self.ledger.pending_deliveries(self.conversation_id):
             record.delivery_status = "retained_in_console"
             record.updated_at = now
@@ -188,20 +192,42 @@ class ConversationCoordinator:
             if record and self.played_sample_pos <= (record.report_start_sample or 0):
                 self._interrupt_report()
 
+    @property
+    def speaking_report(self) -> TaskRecord | None:
+        if self._speaking_task_id is None:
+            return None
+        return self.ledger.get(self.conversation_id, self._speaking_task_id)
+
+    def confirms_report(self) -> bool:
+        record = self.speaking_report
+        return record is not None and self._is_report_turn(record, require_result=True)
+
+    def note_consult_request(self) -> None:
+        # The tool call itself answers the user turn. Gemini may wait silently for its
+        # result without emitting an intervening audio turnComplete.
+        self._user_turn_started = None
+
     def note_output_transcript(self, text: str) -> None:
-        if self._speaking_task_id is not None and len(self._report_transcript) < 80:
-            self._report_transcript += _spoken_words(text)[:80]
+        if self._speaking_task_id is not None and len(self._report_transcript) < 1024:
+            self._report_transcript = (self._report_transcript + spoken_words(text))[:1024]
 
     def _is_report_turn(self, record: TaskRecord, *, require_result: bool = False) -> bool:
         # PCM carries no call ID. Confirm the task-specific spoken introduction from
         # the output transcription, which can precede or follow its PCM chunks.
         # Live may say "t dash 1" even when prompted with just the number.
+        if record.inline_answer:
+            expected = spoken_words(record.result_text or record.error_text or "")
+            if not expected or not self._report_transcript:
+                return False
+            if require_result:
+                return self._report_transcript == expected[:1024]
+            return expected.startswith(self._report_transcript)
         for intro in (
             *record.report_intros,
             *report_intros_for(record.task_id),
             *report_intros_for(record.task_id.replace("-", " dash ")),
         ):
-            words = _spoken_words(intro)
+            words = spoken_words(intro)
             for prefix in (words, words.translate(_SPOKEN_DIGITS)):
                 if self._report_transcript.startswith(prefix):
                     return not require_result or len(self._report_transcript) > len(prefix)
@@ -245,6 +271,9 @@ class ConversationCoordinator:
                 start = record.report_start_sample or 0
                 if final_sample_pos > start and self._is_report_turn(record, require_result=True):
                     record.report_end_sample = final_sample_pos
+                elif record.inline_answer and final_sample_pos == start:
+                    # A silent boundary can end the tool-request turn before the answer begins.
+                    pass
                 else:
                     self._release_unheard_report(record)
             self._maybe_settle_spoken_report()
@@ -406,6 +435,7 @@ class ConversationCoordinator:
         task_id: str,
         description: str,
         provider_call_id: str | None = None,
+        tool_name: Literal["delegate_task", "consult_snail"] = "delegate_task",
         adapter: str = "agy",
         model: str | None = None,
         effort: str | None = None,
@@ -420,6 +450,8 @@ class ConversationCoordinator:
             task_id=task_id,
             description=description,
             provider_call_id=provider_call_id,
+            tool_name=tool_name,
+            caller_role=self.caller_role,
             adapter=adapter,
             model=model,
             effort=effort,

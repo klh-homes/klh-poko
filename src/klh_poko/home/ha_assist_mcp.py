@@ -24,7 +24,14 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 
 # Reserved Poko orchestration tool names that an upstream MCP server must never shadow.
 RESERVED_LIVE_TOOL_NAMES = frozenset(
-    {"delegate_task", "cancel_task", "check_task_status", "home_control", "sleep_conversation"}
+    {
+        "consult_snail",
+        "delegate_task",
+        "cancel_task",
+        "check_task_status",
+        "home_control",
+        "sleep_conversation",
+    }
 )
 
 # Read-only HA Assist MCP canonical tools safe for both Owner and Guest callers.

@@ -125,7 +125,7 @@ def translate_gemini_server_message(
         for fn in getattr(tool_call, "function_calls", None) or []:
             events.append(
                 ToolCallEvent(
-                    call_id=str(getattr(fn, "id", "")),
+                    call_id=str(getattr(fn, "id", None) or ""),
                     name=str(getattr(fn, "name", "")),
                     args=dict(getattr(fn, "args", None) or {}),
                 )
@@ -228,7 +228,7 @@ def build_gemini_function_response(
 
     sched_enum = types.FunctionResponseScheduling(scheduling) if scheduling is not None else None
     return types.FunctionResponse(
-        id=call_id,
+        id=call_id or None,
         name=name,
         response=dict(result),
         scheduling=sched_enum,

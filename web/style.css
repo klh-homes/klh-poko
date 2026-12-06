@@ -189,3 +189,15 @@ dialog form { display: flex; flex-direction: column; gap: 10px; }
   .topbar { flex-wrap: wrap; gap: 8px; }
   .usage-table { font-size: 13px; }
 }
+
+.timing-card { padding: 12px; }
+.timing-card h2 { color: var(--text); }
+.timing-card p { margin: 8px 0; color: var(--accent); font-variant-numeric: tabular-nums; }
+.timing-details {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: 8px 16px;
+}
+.timing-details dt { color: var(--muted); }
+.timing-details dd { margin: 2px 0 0; font-variant-numeric: tabular-nums; }

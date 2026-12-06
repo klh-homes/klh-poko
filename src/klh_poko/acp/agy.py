@@ -2,12 +2,63 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
-from klh_poko.acp.manager import AcpLauncher, SpawnSpec
+from klh_poko.acp.manager import AcpLauncher, AcpSession, SpawnSpec
 from klh_poko.config import McpServerEntry
+
+# agy reads these rules from its CLI settings directory. The explicit tool
+# allowlist avoids the CLI's default tool set; its one tool is denied as well.
+_CONSULT_AGENT = """\
+---
+name: poko-consult
+description: Answer a household question from the facts Poko supplies.
+mainAgent: true
+subagent: false
+tools: [read_file]
+commandExecutionPolicy: "off"
+---
+Give a concise answer using the supplied facts. Ask for a missing fact when necessary.
+"""
+_CONSULT_SETTINGS = {
+    "toolPermission": "strict",
+    "permissions": {
+        "deny": [
+            "read_file(*)",
+            "write_file(*)",
+            "command(*)",
+            "mcp(*)",
+            "read_url(*)",
+            "execute_url(*)",
+        ],
+    },
+}
+# On its first launch agy imports these pre-migration customizations from
+# application data into a new global config. They belong to regular jobs.
+_LEGACY_CUSTOMIZATIONS = (
+    "rules",
+    "skills",
+    "agents",
+    "plugins",
+    "workflows",
+    "rules.json",
+    "skills.json",
+    "agents.json",
+    "plugins.json",
+    "hooks.json",
+    "mcp_config.json",
+)
+_CONSULT_START = """\
+set -eu
+[ "$("$1" --version)" = "1.5.24" ] ||
+    { echo 'Unverified Antigravity consultation runtime' >&2; exit 1; }
+exec "$@"
+"""
 
 
 class AgyAcpLauncher(AcpLauncher):
@@ -56,6 +107,66 @@ class AgyAcpLauncher(AcpLauncher):
             "LANG": os.environ.get("LANG", "C.UTF-8"),
         }
         return SpawnSpec(command=cmd, env=env, cwd=workspace_dir)
+
+    def build_consult_spawn_spec(self, *, workspace_dir: Path) -> SpawnSpec:
+        """Start a private agent with native deny rules, using agy's own cached login."""
+        home = self._home_dir.resolve()
+        app_data = home / ".gemini" / "antigravity-cli"
+        if not app_data.is_dir():
+            raise RuntimeError("Antigravity consultation requires an existing agy login")
+        if any((app_data / name).exists() for name in _LEGACY_CUSTOMIZATIONS):
+            raise RuntimeError("Antigravity consultation unavailable with legacy customizations")
+        binary = shutil.which(self._binary)
+        if not binary:
+            raise RuntimeError("Antigravity consultation requires the pinned agy CLI")
+
+        scratch = TemporaryDirectory(dir=app_data, prefix="poko-consult-")
+        try:
+            profile = Path(scratch.name)
+            cwd = profile / "workspace"
+            agents = cwd / ".agents" / "agents"
+            agents.mkdir(parents=True)
+            (agents / "poko-consult.md").write_text(_CONSULT_AGENT)
+            (profile / "settings.json").write_text(json.dumps(_CONSULT_SETTINGS))
+
+            # --gemini-dir selects a fresh global customization tree. The parent
+            # application-data directory keeps OAuth under agy's ownership. The
+            # named CLI subdirectory selects only this session's settings and logs.
+            return SpawnSpec(
+                command=[
+                    "/bin/sh",
+                    "-c",
+                    _CONSULT_START,
+                    "poko-agy-consult",
+                    binary,
+                    "acp",
+                    "--gemini-dir",
+                    str(profile.relative_to(home)),
+                    "--app-data-dir",
+                    "..",
+                    "--cli_dir_name",
+                    profile.name,
+                    "--include-default-customizations=false",
+                    "--agent",
+                    "poko-consult",
+                ],
+                env={
+                    "HOME": str(home),
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "LANG": "C.UTF-8",
+                },
+                cwd=cwd,
+                scratch=scratch,
+            )
+        except BaseException:
+            scratch.cleanup()
+            raise
+
+    async def verify_consult_session(self, session: AcpSession) -> None:
+        if not any(
+            opt.id == "mode" and opt.current_value == "default" for opt in session.config_options
+        ):
+            raise RuntimeError("Antigravity did not confirm default permission mode")
 
     def translate_mcp_servers(
         self,

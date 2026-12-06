@@ -98,6 +98,27 @@ def build_live_tool_declarations(
         tools.extend(
             [
                 ToolDeclaration(
+                    name="consult_snail",
+                    description=(
+                        "Ask 小蝸 for a read-only recommendation during this conversation. "
+                        "Use only when a direct answer needs more reasoning. Supply the latest "
+                        "question and relevant known facts, constraints and search findings. "
+                        "Wait for the answer; only speak a waiting notice if the tool asks. "
+                        "For corrections or related follow-ups set continue_task_id to the prior "
+                        "consultation ID or 'latest'. Never use this tool to execute actions."
+                    ),
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "question": {"type": "string"},
+                            "context": {"type": "string"},
+                            "continue_task_id": {"type": "string"},
+                        },
+                        "required": ["question"],
+                    },
+                    non_blocking=True,
+                ),
+                ToolDeclaration(
                     name="delegate_task",
                     description=(
                         "Delegate to 小蝸 (ACP) for household memory, explicit 小蝸/慢腦 requests "

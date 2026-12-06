@@ -1,10 +1,10 @@
 import { openCalibration } from "./calibration.js";
-
+import { openTimings } from "./timings.js";
 import { openUsage } from "./usage.js";
 
 const query = new URLSearchParams(location.search);
-const view = query.has("usage") ? "usage" : query.has("calibration") ? "calibration" : "voice";
-const openOwnerView = view === "usage" ? openUsage : openCalibration;
+const ownerViews = { usage: openUsage, calibration: openCalibration, timings: openTimings };
+const view = Object.keys(ownerViews).find((key) => query.has(key)) ?? "voice";
 const HEADER_SIZE = 17;
 const FRAME_KIND_CLIENT_PCM16K = 1;
 const FRAME_KIND_SERVER_PCM24K = 2;
@@ -434,7 +434,7 @@ els.loginForm.onsubmit = async (ev) => {
   if (resp.ok) {
     els.tokenInput.value = "";
     els.loginDialog.close();
-    if (view !== "voice") return openOwnerView();
+    if (view !== "voice") return ownerViews[view]();
     logLine("system", "Authenticated as owner");
     connectWs();
   } else {
@@ -447,7 +447,7 @@ if (view === "voice") {
 } else {
   for (const el of document.querySelectorAll("[data-voice]")) el.hidden = true;
   document.getElementById(view).hidden = false;
-  document.getElementById(view === "usage" ? "usageLink" : "modeLink").hidden = true;
+  document.querySelector(`.top-actions a[href="/?${view}"]`).hidden = true;
   document.getElementById("voiceLink").hidden = false;
-  openOwnerView();
+  ownerViews[view]();
 }
