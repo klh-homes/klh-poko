@@ -10,8 +10,8 @@ const routes = {
   direct: "直接回答",
   search: "Google 搜尋",
   ha: "Home Assistant",
-  consult: "當場請教小蝸",
-  delegate: "背景交辦小蝸",
+  consult: "當場深度分析",
+  delegate: "背景任務",
 };
 const hints = {
   none: "無",
@@ -53,7 +53,7 @@ function renderTurn(turn) {
   if (turn.route === "consult" || turn.route === "delegate" || turn.acp_mode) {
     metric(list, "ACP 工作階段", { fresh: "新開", reused: "沿用" }[turn.acp_mode] ?? "—");
     metric(list, "ACP 啟動／取用", duration(turn.startup_ms));
-    metric(list, "小蝸產生答案", duration(turn.calculation_ms));
+    metric(list, "ACP 產生答案", duration(turn.calculation_ms));
     metric(list, "等待提示", hints[turn.hint] ?? "—");
   }
   metric(list, "結果就緒至送出音訊", duration(turn.result_to_send_ms));

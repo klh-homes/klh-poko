@@ -18,4 +18,4 @@ farewell() {
     sox /tmp/prompt.wav -b 16 "$1.wav" rate 24000
 }
 farewell sleep '我先休息囉，需要我再叫我。'
-farewell sleep-busy '小蝸還在忙，我先休息囉。下次叫我，我再跟你說結果。'
+farewell sleep-busy '剛剛的事我還在背景處理，我先休息囉。下次叫我，我再跟你說結果。'

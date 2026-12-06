@@ -86,7 +86,7 @@ function renderTasks(tasks) {
   if (!tasks.length) {
     const empty = document.createElement("p");
     empty.className = "muted";
-    empty.textContent = "目前沒有小蝸任務。";
+    empty.textContent = "目前沒有背景任務。";
     els.taskList.appendChild(empty);
     return;
   }
@@ -96,7 +96,7 @@ function renderTasks(tasks) {
 
     const header = document.createElement("header");
     const title = document.createElement("strong");
-    const state = t.consult_deferred && t.exec_status === "running" ? "請教中，稍後回報" : t.exec_status;
+    const state = t.consult_deferred && t.exec_status === "running" ? "分析中，稍後回報" : t.exec_status;
     title.textContent = `#${t.task_id} (${state})`;
     const statusPill = document.createElement("span");
     statusPill.className = "pill";

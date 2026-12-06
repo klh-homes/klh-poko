@@ -74,7 +74,7 @@ async def test_idle_delivery_waits_for_speech_and_playback_completion() -> None:
     assert rec.delivery_status == "speaking"
 
     # Playback completes -> marks task spoken with exact played samples.
-    coord.note_output_transcript("小蜗任务 T 一回报，备份都正常。")
+    coord.note_output_transcript("備份都正常。")
     await coord.set_model_active(False, final_sample_pos=48_000)
     await coord.handle_playback_ack(
         stream_epoch=coord.stream_epoch,
@@ -103,7 +103,7 @@ async def test_ordinary_barge_in_flushes_playback_and_preserves_running_job() ->
 
     # User interrupts mid-report after 12,000 samples.
     sink.output_sample_pos = 15_000
-    coord.note_output_transcript("小蝸任務 speak 回報，")
+    coord.note_output_transcript("剛剛查的報告已經好了，")
     new_epoch = await coord.handle_barge_in(played_sample_pos=12_000)
     assert new_epoch == 1
     assert len(sink.flushes) == 1
@@ -272,7 +272,7 @@ async def test_reconnect_detaches_old_call_id_and_sleep_clears_speaking_task() -
     coord.register_task(task_id="t2", description="Job 2", provider_call_id="call-2")
     await coord.on_task_completed("t2", "Report 2")
     assert sink.delivered == ["t1", "t1"]
-    coord.note_output_transcript("小蝸任務 t1 回報一切正常")
+    coord.note_output_transcript("剛剛查的都正常。")
     sink.output_sample_pos = 480
     await coord.set_model_active(False, final_sample_pos=480)
     await coord.handle_playback_ack(
@@ -356,7 +356,7 @@ async def test_unheard_report_retries_once_and_never_credits_other_playback(empt
 
 @pytest.mark.parametrize(
     "unconfirmed",
-    ["已交給小蝸處理。", "已經交給小蝸了。", "Handed off to the slow brain."],
+    ["我在背景幫你處理。", "已經在背景幫你查了。", "Working on it in the background."],
 )
 async def test_new_user_utterance_ends_attribution_of_unanswered_report(unconfirmed: str) -> None:
     sink = FakeSink()
@@ -505,7 +505,7 @@ async def test_pre_playback_barge_in_keeps_result_pending_and_drops_old_acks(
     report = coord.register_task(task_id="t-1", description="Check the lights")
     await coord.on_task_completed("t-1", "廚房燈亮著。")
     if pcm_queued:
-        coord.note_output_transcript("小蝸任務一回報，廚房燈亮著。")
+        coord.note_output_transcript("廚房燈亮著。")
         await coord.set_model_active(True)
         sink.output_sample_pos = 480
     await coord.handle_barge_in(played_sample_pos=0)

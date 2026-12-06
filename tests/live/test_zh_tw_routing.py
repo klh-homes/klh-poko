@@ -24,10 +24,8 @@ pytestmark = pytest.mark.live
 RECORDINGS = Path(__file__).resolve().parents[1] / "fixtures" / "zh_tw_routes"
 CASES = [
     ("control", "home_control"),
-    ("advice", "consult_snail"),
+    ("advice", "consult_brain"),
     ("history", "delegate_task"),
-    ("ask_snail", "consult_snail"),
-    ("assign_snail", "delegate_task"),
 ]
 
 
@@ -89,6 +87,6 @@ async def test_zh_tw_voice_route(name: str, expected: str) -> None:
             else:
                 home.execute_home_control.assert_not_awaited()
                 brain.run_job.assert_awaited_once()
-                assert brain.run_job.await_args.kwargs["consult"] == (expected == "consult_snail")
+                assert brain.run_job.await_args.kwargs["consult"] == (expected == "consult_brain")
     finally:
         await bridge.close()

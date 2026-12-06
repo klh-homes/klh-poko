@@ -30,17 +30,21 @@ class ConversationSink(Protocol):
 
 
 REPORT_RESPONSE_TIMEOUT_SECONDS = 15.0
-_TRANSCRIPT_CHARACTERS = str.maketrans("蜗务报零〇一二兩三四五六七八九", "蝸務報001223456789")
+_TRANSCRIPT_CHARACTERS = str.maketrans("务报零〇一二兩三四五六七八九", "務報001223456789")
 _HANDOFF_ACK_PREFIXES = (
-    "已交給",
-    "已經交給",
-    "交給小蝸",
-    "交給小娃",
-    "好的已交給",
-    "好的已經交給",
-    "好已交給",
-    "handedoff",
-    "delegated",
+    "我在背景幫你",
+    "我先在背景幫你",
+    "已在背景",
+    "已經在背景",
+    "好的我在背景",
+    "好我在背景",
+    "好已在背景",
+    "好的已在背景",
+    "已開始在背景",
+    "已經開始在背景",
+    "workingonitinthebackground",
+    "startedabackgroundtask",
+    "iwillcheckinthebackground",
 )
 
 
@@ -462,7 +466,7 @@ class ConversationCoordinator:
         task_id: str,
         description: str,
         provider_call_id: str | None = None,
-        tool_name: Literal["delegate_task", "consult_snail"] = "delegate_task",
+        tool_name: Literal["delegate_task", "consult_brain"] = "delegate_task",
         adapter: str = "agy",
         model: str | None = None,
         effort: str | None = None,

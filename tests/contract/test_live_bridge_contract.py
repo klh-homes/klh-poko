@@ -297,9 +297,7 @@ async def test_phase1_milestone_second_command_reconnect_and_idle_delivery(
 
         # 6. live2 streams spoken report audio, finishes turn, client ACKs full playout -> spoken!
         #    (epoch 1 was barge-in flush; epoch 2 was GoAway live_reconnect flush)
-        live2.push(
-            TranscriptDeltaEvent(role="assistant", text="小蝸任務一回報，備份正常。", final=True)
-        )
+        live2.push(TranscriptDeltaEvent(role="assistant", text="剛剛查的備份都正常。", final=True))
         live2.push(AudioDeltaEvent(pcm24k=b"\x03\x04" * (OUTPUT_FRAME_BYTES // 2)))
         live2.push(ModelIdleEvent())
         await _wait_for(lambda: len(transport.binaries) == 2)
@@ -1345,19 +1343,13 @@ async def test_wake_delivers_each_retained_outcome_only_after_its_playback_ack()
         await coord.on_task_failed(records[2].task_id, outcomes[2])
         await bridge.wake()
         live = adapters[-1]
-        # Live can speak the complete wire ID, including the word "dash".
-        spoken_labels = ("零", "t dash 1", "T-two")
         for i, (record, outcome) in enumerate(zip(records, outcomes, strict=True)):
             await _wait_for(lambda expected=i + 1: len(live.text_contexts) == expected)
             assert outcome in live.text_contexts[-1]
             assert record.delivery_status == "speaking"
-            live.push(TranscriptDeltaEvent(role="assistant", text="小蝸任務 "))
+            live.push(TranscriptDeltaEvent(role="assistant", text="剛才查的結果："))
             live.push(AudioDeltaEvent(pcm24k=bytes(OUTPUT_FRAME_BYTES)))
-            live.push(
-                TranscriptDeltaEvent(
-                    role="assistant", text=f"{spoken_labels[i]} 回報，{outcome}", final=True
-                )
-            )
+            live.push(TranscriptDeltaEvent(role="assistant", text=outcome, final=True))
             live.push(ModelIdleEvent())
             await _wait_for(lambda current=record: current.report_end_sample is not None)
             await bridge.handle_playback_ack(

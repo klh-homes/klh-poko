@@ -125,7 +125,7 @@ async def test_consult_then_explicit_command(tmp_path: Path) -> None:
             raise RuntimeError("Voice acceptance requires one continuous Live session")
         return ObservedGemini(api_key=os.environ["GEMINI_API_KEY"])
 
-    snail = create_autospec(AcpBrainManager, instance=True)
+    brain = create_autospec(AcpBrainManager, instance=True)
     answers = iter(ANSWERS)
 
     async def advise(*, consult: bool, on_session_ready: Any, parent_job_id: str | None, **_: Any):
@@ -133,7 +133,7 @@ async def test_consult_then_explicit_command(tmp_path: Path) -> None:
         on_session_ready(parent_job_id is not None)
         return AcpSessionResult(text=next(answers), stop_reason="end_turn")
 
-    snail.run_job.side_effect = advise
+    brain.run_job.side_effect = advise
     home = create_autospec(HomeControlExecutor, instance=True)
     home.execute_home_control.return_value = {
         "ok": True,
@@ -151,7 +151,7 @@ async def test_consult_then_explicit_command(tmp_path: Path) -> None:
         persona=persona,
         transport=peer,
         ledger=ledger,
-        brain_manager=snail,
+        brain_manager=brain,
         home_executor=home,
         live_factory=connect_once,
         max_reconnect_attempts=1,
@@ -183,7 +183,7 @@ async def test_consult_then_explicit_command(tmp_path: Path) -> None:
                 routes = [call.name for call in calls[call_start:]]
                 print(f"{name} | input={heard} | tools={routes} | output={spoken} | {recording}")
                 assert heard.strip() and spoken.strip() and any(output)
-                assert routes == ["consult_snail" if i < len(ANSWERS) else "home_control"]
+                assert routes == ["consult_brain" if i < len(ANSWERS) else "home_control"]
 
                 # Wait out the recorded duration, then acknowledge this epoch's final sample.
                 last = frames[-1]
@@ -202,8 +202,8 @@ async def test_consult_then_explicit_command(tmp_path: Path) -> None:
                     assert records[i].delivery_status == "spoken"
                     assert records[i].played_samples > 0
         assert connections == 1
-        assert snail.run_job.await_count == 2
-        first, follow = snail.run_job.await_args_list
+        assert brain.run_job.await_count == 2
+        first, follow = brain.run_job.await_args_list
         assert follow.kwargs["parent_job_id"] == first.kwargs["job_id"]
         home.execute_home_control.assert_awaited_once()
         call = home.execute_home_control.await_args
