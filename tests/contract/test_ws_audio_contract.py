@@ -18,7 +18,12 @@ from klh_poko.audio.protocol import (
     encode_audio_frame,
 )
 from klh_poko.config import ServerSettings
-from klh_poko.main import WS_CLOSE_PROTOCOL_ERROR, WS_CLOSE_UNAUTHORIZED, create_app
+from klh_poko.main import (
+    WS_CLOSE_PROTOCOL_ERROR,
+    WS_CLOSE_SUPERSEDED,
+    WS_CLOSE_UNAUTHORIZED,
+    create_app,
+)
 
 
 def _make_client(
@@ -28,6 +33,7 @@ def _make_client(
     satellite_token: str = "sat-secret",
     host: str = "0.0.0.0",
     insecure_dev_mode: bool = False,
+    allowed_origins: list[str] | None = None,
 ) -> TestClient:
     repo_persona = Path(__file__).resolve().parents[2] / "persona"
     settings = ServerSettings(
@@ -38,6 +44,7 @@ def _make_client(
         poko_owner_token=owner_token,
         poko_satellite_token=satellite_token,
         poko_insecure_dev_mode=insecure_dev_mode,
+        poko_allowed_origins=allowed_origins or [],
     )
     app = create_app(settings=settings)
     return TestClient(app)
@@ -86,10 +93,13 @@ def test_healthz_console_routes_and_auth_boundaries(tmp_path: Path) -> None:
     assert r.json()["agent"] == "Poko"
     assert r.json()["console_mounted"] is True
 
-    # Console HTML and AudioWorklet assets must be served.
-    assert client.get("/").status_code == 200
+    # Console HTML and AudioWorklet assets must be served with revalidation headers.
+    index_resp = client.get("/")
+    assert index_resp.status_code == 200
+    assert index_resp.headers["cache-control"] == "no-cache"
     worklet_resp = client.get("/static/worklet.js")
     assert worklet_resp.status_code == 200
+    assert worklet_resp.headers["cache-control"] == "no-cache"
     assert "PokoAudioProcessor" in worklet_resp.text
 
     # Unauthenticated status and WS are rejected.
@@ -113,6 +123,7 @@ def test_healthz_console_routes_and_auth_boundaries(tmp_path: Path) -> None:
 
     status_resp = client.get("/api/status")
     assert status_resp.status_code == 200
+    assert status_resp.headers["cache-control"] == "no-store"
     assert status_resp.json()["caller_role"] == "owner"
 
 
@@ -420,3 +431,92 @@ def test_calibration_validation_persistence_and_reset(
     assert _make_client(tmp_path).get(api, headers=owner).json()["settings"] == defaults | {
         "window_ms": 250
     }
+
+
+def test_allowed_origins_apply_to_login_and_owner_mutations(tmp_path: Path) -> None:
+    allowed = "https://poko.example"
+    client = _make_client(tmp_path, allowed_origins=[allowed])
+    assert (
+        client.post(
+            "/api/login",
+            json={"token": "owner-secret"},
+            headers={"Origin": "https://evil.example"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/login",
+            json={"token": "owner-secret"},
+            headers={"Origin": allowed},
+        ).status_code
+        == 200
+    )
+    settings = client.get("/api/room-arbitration").json()["settings"]
+    assert (
+        client.put(
+            "/api/room-arbitration",
+            json=settings,
+            headers={"Origin": allowed},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.put(
+            "/api/room-arbitration",
+            json=settings,
+            headers={"Origin": "https://evil.example"},
+        ).status_code
+        == 403
+    )
+
+
+def test_timer_device_reconnect_supersedes_same_credential_and_blocks_cross_credential(
+    tmp_path: Path,
+) -> None:
+    client = _make_client(tmp_path)
+    owner_headers = {"Authorization": "Bearer owner-secret"}
+    sat_headers = {"Authorization": "Bearer sat-secret"}
+    hello = {
+        "type": "hello",
+        "satellite_id": "web-tab-1",
+        "mode": "woke",
+        "local_timers": True,
+    }
+
+    with client.websocket_connect("/ws/audio", headers=owner_headers) as ws1:
+        ws1.receive_json()  # initial state
+        ws1.receive_json()  # initial task_ledger
+        ws1.send_json(hello)
+        assert ws1.receive_json()["type"] == "timer_schedule"
+        assert ws1.receive_json()["awake"] is True
+
+        # Different credential must not supersede an active owner timer device.
+        with client.websocket_connect("/ws/audio", headers=sat_headers) as ws_sat:
+            ws_sat.receive_json()
+            ws_sat.receive_json()
+            ws_sat.send_json(hello)
+            with pytest.raises(WebSocketDisconnect) as cross_exc:
+                ws_sat.receive_json()
+            assert cross_exc.value.code == WS_CLOSE_PROTOCOL_ERROR
+
+        # Same credential reconnecting supersedes the stale socket cleanly.
+        with client.websocket_connect("/ws/audio", headers=owner_headers) as ws2:
+            ws2.receive_json()
+            ws2.receive_json()
+            ws2.send_json(hello)
+            assert ws2.receive_json()["type"] == "timer_schedule"
+            assert ws2.receive_json()["awake"] is True
+
+            with pytest.raises(WebSocketDisconnect) as superseded_exc:
+                ws1.receive_json()
+            assert superseded_exc.value.code == WS_CLOSE_SUPERSEDED
+
+            # Stale ws1 cleanup must not unregister ws2 from connected_timer_devices.
+            with client.websocket_connect("/ws/audio", headers=sat_headers) as ws_sat2:
+                ws_sat2.receive_json()
+                ws_sat2.receive_json()
+                ws_sat2.send_json(hello)
+                with pytest.raises(WebSocketDisconnect) as still_owned_exc:
+                    ws_sat2.receive_json()
+                assert still_owned_exc.value.code == WS_CLOSE_PROTOCOL_ERROR

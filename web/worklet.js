@@ -70,6 +70,10 @@ class PokoAudioProcessor extends AudioWorkletProcessor {
       const msg = event.data;
       if (msg.type === "flush") {
         this.streamEpoch = msg.streamEpoch;
+        if (typeof msg.playedSamplePos === "number") {
+          this.playedSamplePos = msg.playedSamplePos;
+          this.samplesSinceAck = 0;
+        }
         this.playQueue = [];
         this.playbackResampler.reset();
         this.pendingFlushAckEpoch = this.streamEpoch;

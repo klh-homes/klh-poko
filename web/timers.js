@@ -31,7 +31,11 @@ export function applyTimerSchedule(timers) {
 
 function arm() {
   for (const oscillator of oscillators) {
-    oscillator.stop();
+    try {
+      oscillator.stop();
+    } catch {
+      // Oscillator may already have ended before onended fired.
+    }
   }
   oscillators.clear();
   if (!schedule.length) return true;

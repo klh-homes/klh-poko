@@ -169,6 +169,10 @@ class DeviceTimers:
         if self._pending and self._pending[0] == token and not self._pending[1].done():
             self._pending[1].set_result(armed)
 
+    def cancel_pending(self) -> None:
+        if self._pending and not self._pending[1].done():
+            self._pending[1].set_result(False)
+
     async def execute(self, args: dict[str, Any]) -> dict[str, Any]:
         try:
             command = TimerCommand.model_validate(args)

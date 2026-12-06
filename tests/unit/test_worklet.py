@@ -112,12 +112,32 @@ for (const m of p3.messages) {
   if (m.type === "capture") capturedTotal += m.samples.length;
 }
 
+// 4. Reconnect flush resets streamEpoch and playedSamplePos back to 0 so new session
+//    audio at samplePos=0 renders and acknowledges accurately.
+p1.port.onmessage({ data: { type: "flush", streamEpoch: 0, playedSamplePos: 0 } });
+p1.process([[]], [[new Float32Array(128)]]);
+p1.port.onmessage({
+  data: {
+    type: "audio",
+    streamEpoch: 0,
+    samplePos: 0,
+    serverSamples: 480,
+    samples: new Float32Array(480).fill(0.4),
+  },
+});
+const outReconnected = new Float32Array(480);
+p1.process([[]], [[outReconnected]]);
+const reconnectAcks = p1.messages.filter((m) => m.type === "playback_ack");
+const reconnectFinalAck = reconnectAcks[reconnectAcks.length - 1];
+
 console.log(JSON.stringify({
   posBeforeFlush,
   flushRenderedEpoch: flushRendered ? flushRendered.streamEpoch : null,
   finalAck,
   restartedFirstSample: outRestart[0],
   capturedTotal,
+  reconnectedFirstSample: outReconnected[0],
+  reconnectFinalAck,
 }));
 """
     proc = subprocess.run(
@@ -134,3 +154,7 @@ console.log(JSON.stringify({
     assert data["finalAck"]["playbackActive"] is False
     assert data["restartedFirstSample"] == pytest.approx(0.75)
     assert data["capturedTotal"] == 64_000
+    assert data["reconnectedFirstSample"] == pytest.approx(0.4)
+    assert data["reconnectFinalAck"]["streamEpoch"] == 0
+    assert data["reconnectFinalAck"]["playedSamplePos"] == 480
+    assert data["reconnectFinalAck"]["playbackActive"] is False

@@ -9,6 +9,7 @@ import secrets
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -27,7 +28,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 from starlette.requests import HTTPConnection
-from starlette.types import Message
+from starlette.responses import Response as StarletteResponse
+from starlette.types import Message, Scope
 
 from klh_poko import __version__
 from klh_poko.acp.agy import AgyAcpLauncher
@@ -69,6 +71,7 @@ SESSION_COOKIE_NAME = "poko_session"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 WS_CLOSE_PROTOCOL_ERROR = 4400
 WS_CLOSE_UNAUTHORIZED = 4401
+WS_CLOSE_SUPERSEDED = 4409
 WS_MAX_CLOSE_REASON_BYTES = 123
 
 
@@ -139,6 +142,21 @@ class _WsClientTransport:
 
     async def send_text(self, text: str) -> None:
         await self._ws.send_text(text)
+
+
+class _NoCacheStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope: Scope) -> StarletteResponse:
+        response = await super().get_response(path, scope)
+        response.headers.setdefault("Cache-Control", "no-cache")
+        return response
+
+
+@dataclass
+class _TimerConnection:
+    ws: WebSocket
+    credential: Literal["owner", "satellite"]
+    conv_id: str
+    bridge: ConversationBridge
 
 
 def _constant_time_eq(a: str, b: str) -> bool:
@@ -243,7 +261,7 @@ def create_app(
     owner_sessions: set[str] = set()
     ledger = TaskLedger()
     timing_history = TimingHistory()
-    connected_timer_devices: set[str] = set()
+    connected_timer_devices: dict[str, _TimerConnection] = {}
     calibration = CalibrationStore(cfg.poko_state_dir, cfg.poko_wake_window_ms)
     room_arbiter = RoomArbiter(cfg.poko_wake_window_ms)
     room_arbiter.settings = calibration.load()
@@ -305,7 +323,7 @@ def create_app(
 
     @app.post("/api/login")
     async def login(body: LoginRequest, response: Response, request: Request) -> dict[str, Any]:
-        if not is_console_origin_allowed(request):
+        if not is_console_origin_allowed(request, allowed_origins=cfg.poko_allowed_origins):
             raise HTTPException(status_code=403, detail="Cross-origin login rejected")
         if not cfg.poko_owner_token:
             raise HTTPException(
@@ -333,6 +351,7 @@ def create_app(
     @app.get("/api/status")
     async def status(
         request: Request,
+        response: Response,
         poko_session: str | None = Cookie(default=None),
     ) -> dict[str, Any]:
         credential = credential_kind(
@@ -341,6 +360,7 @@ def create_app(
         )
         if credential is None:
             raise HTTPException(status_code=401, detail="Authentication required")
+        response.headers["Cache-Control"] = "no-store"
         return {
             "caller_role": role,
             "persona": loaded_persona.config.model_dump(),
@@ -366,7 +386,7 @@ def create_app(
         if request.method != "GET":
             # Browsers attach Origin to these methods. A native client may omit it
             # only when it explicitly presents the owner bearer credential.
-            if not is_console_origin_allowed(request) or (
+            if not is_console_origin_allowed(request, allowed_origins=cfg.poko_allowed_origins) or (
                 request.headers.get("origin") is None
                 and credential_kind(session_cookie=None, auth_header=auth, allow_dev=False)
                 != "owner"
@@ -528,15 +548,39 @@ def create_app(
                             if not hello.satellite_id.strip() or len(hello.satellite_id) > 128:
                                 raise ValueError("Invalid timer device ID")
                             if timer_device is None:
-                                if device in connected_timer_devices:
-                                    raise ValueError("Timer device already connected")
+                                previous = connected_timer_devices.get(device)
+                                if previous is not None and previous.ws is not ws:
+                                    if previous.credential != credential:
+                                        raise ValueError("Timer device already connected")
                                 timer_device = device
-                                connected_timer_devices.add(device)
+                                connected_timer_devices[device] = _TimerConnection(
+                                    ws=ws,
+                                    credential=credential,
+                                    conv_id=conv_id,
+                                    bridge=bridge,
+                                )
+                                if previous is not None and previous.ws is not ws:
+                                    prev_timers = previous.bridge.device_timers
+                                    previous.bridge.device_timers = None
+                                    if prev_timers is not None:
+                                        prev_timers.cancel_pending()
+                                    room_arbiter.withdraw(previous.conv_id)
+                                    with suppress(Exception):
+                                        async with asyncio.timeout(1.0):
+                                            await previous.ws.close(
+                                                code=WS_CLOSE_SUPERSEDED,
+                                                reason="Replaced by newer connection",
+                                            )
                                 bridge.device_timers = DeviceTimers(
                                     cfg.poko_state_dir / "timers.sqlite3", device, ws.send_json
                                 )
                                 if not await bridge.device_timers.restore():
                                     bridge.device_timers = None
+                                    if (
+                                        entry := connected_timer_devices.get(device)
+                                    ) is not None and entry.ws is ws:
+                                        connected_timer_devices.pop(device, None)
+                                    timer_device = None
                                     await ws.send_json(
                                         {
                                             "type": "transcript",
@@ -598,16 +642,22 @@ def create_app(
                 incoming.cancel()
                 with suppress(asyncio.CancelledError, WebSocketDisconnect):
                     await incoming
-            if timer_device is not None:
-                connected_timer_devices.discard(timer_device)
+            if bridge.device_timers is not None:
+                bridge.device_timers.cancel_pending()
+            if (
+                timer_device is not None
+                and (entry := connected_timer_devices.get(timer_device)) is not None
+                and entry.ws is ws
+            ):
+                connected_timer_devices.pop(timer_device, None)
             await bridge.close()
 
     if web_dir is not None:
-        app.mount("/static", StaticFiles(directory=str(web_dir)), name="static")
+        app.mount("/static", _NoCacheStaticFiles(directory=str(web_dir)), name="static")
 
         @app.get("/")
         async def console_index() -> FileResponse:
-            return FileResponse(web_dir / "index.html")
+            return FileResponse(web_dir / "index.html", headers={"Cache-Control": "no-cache"})
 
     return app
 
